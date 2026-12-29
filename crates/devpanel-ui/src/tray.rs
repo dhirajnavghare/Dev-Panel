@@ -19,7 +19,6 @@ pub enum TrayAction {
 /// SAFETY: Must be created and updated on the main UI thread (AppKit requirement).
 pub struct TrayController {
     tray: TrayIcon,
-    action_rx: Receiver<TrayAction>,
     item_actions: BTreeMap<String, TrayAction>,
     last_signature: String,
     menu_rx: Receiver<muda::MenuEvent>,
@@ -56,14 +55,12 @@ impl TrayController {
             ctx_click.request_repaint();
         }));
 
-        let (_unused_tx, action_rx) = mpsc::channel();
         let mut item_actions = BTreeMap::new();
         item_actions.insert("show".to_string(), TrayAction::ShowWindow);
         item_actions.insert("quit".to_string(), TrayAction::QuitPrompt);
 
         Some(Self {
             tray,
-            action_rx,
             item_actions,
             last_signature: String::new(),
             menu_rx,
@@ -162,9 +159,6 @@ impl TrayController {
 
     pub fn poll_actions(&self) -> Vec<TrayAction> {
         let mut out = Vec::new();
-        while let Ok(a) = self.action_rx.try_recv() {
-            out.push(a);
-        }
         while let Ok(ev) = self.menu_rx.try_recv() {
             if let Some(action) = self.item_actions.get(ev.id.as_ref()) {
                 out.push(action.clone());

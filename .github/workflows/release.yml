@@ -40,12 +40,15 @@ jobs:
         run: |
           if [[ -n "${APPLE_CERT_BASE64}" && -n "${APPLE_IDENTITY}" ]]; then
             echo "signed=true" >> "$GITHUB_OUTPUT"
+            KC_PASS="$(openssl rand -hex 24)"
+            echo "::add-mask::${KC_PASS}"
+            echo "KC_PATH=${RUNNER_TEMP}/build.keychain" >> "$GITHUB_ENV"
             echo "${APPLE_CERT_BASE64}" | base64 --decode > "${RUNNER_TEMP}/cert.p12"
-            security create-keychain -p "temp" "${RUNNER_TEMP}/build.keychain"
+            security create-keychain -p "${KC_PASS}" "${RUNNER_TEMP}/build.keychain"
             security default-keychain -s "${RUNNER_TEMP}/build.keychain"
-            security unlock-keychain -p "temp" "${RUNNER_TEMP}/build.keychain"
+            security unlock-keychain -p "${KC_PASS}" "${RUNNER_TEMP}/build.keychain"
             security import "${RUNNER_TEMP}/cert.p12" -k "${RUNNER_TEMP}/build.keychain" -P "${APPLE_CERT_PASSWORD}" -T /usr/bin/codesign
-            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "temp" "${RUNNER_TEMP}/build.keychain"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KC_PASS}" "${RUNNER_TEMP}/build.keychain"
             echo "CODESIGN_IDENTITY=${APPLE_IDENTITY}" >> "$GITHUB_ENV"
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
@@ -59,7 +62,7 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME:-dev}"
           ARCHIVE="DevPanel-${VERSION}-macos-arm64.tar.gz"
-          tar -czf "dist/${ARCHIVE}" -C dist DevPanel.app
+          COPYFILE_DISABLE=1 tar -czf "dist/${ARCHIVE}" -C dist DevPanel.app
           shasum -a 256 "dist/${ARCHIVE}" > "dist/SHA256SUMS.txt"
           cargo install --locked cargo-cyclonedx
           cargo cyclonedx --format json --output-file "dist/DevPanel-${VERSION}.cdx.json"
@@ -81,9 +84,15 @@ jobs:
             xcrun stapler staple dist/DevPanel.app
             rm -f dist/DevPanel-notarize.zip
             VERSION="${GITHUB_REF_NAME:-dev}"
-            tar -czf "dist/DevPanel-${VERSION}-macos-arm64.tar.gz" -C dist DevPanel.app
+            COPYFILE_DISABLE=1 tar -czf "dist/DevPanel-${VERSION}-macos-arm64.tar.gz" -C dist DevPanel.app
             shasum -a 256 "dist/DevPanel-${VERSION}-macos-arm64.tar.gz" > dist/SHA256SUMS.txt
           fi
+
+      - name: Clean up temporary signing keychain
+        if: always() && env.KC_PATH != ''
+        run: |
+          security delete-keychain "${KC_PATH}" || true
+          rm -f "${RUNNER_TEMP}/cert.p12"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

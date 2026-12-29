@@ -306,6 +306,13 @@ impl ClipboardStore {
         if !self.settings.persist_to_disk_opted_in || !path.exists() {
             return;
         }
+        // Cap persisted clipboard file size at 8 MiB to prevent OOM on tampered files.
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        if meta.len() > 8 * 1024 * 1024 {
+            return;
+        }
         if let Ok(raw) = std::fs::read_to_string(path)
             && let Ok(items) = serde_json::from_str::<Vec<ClipboardItem>>(&raw)
         {

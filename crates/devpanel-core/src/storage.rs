@@ -346,11 +346,28 @@ fn build_treemap_rects(items: &[(String, PathBuf, u64)]) -> Vec<TreemapRect> {
 }
 
 /// Moves confirmed storage cleanup paths to Trash (never permanent `rm -rf`).
+/// Refuses filesystem root `/` and the user's home directory itself.
 pub fn trash_cleanup_paths(paths: &[PathBuf], confirmed: bool) -> Result<usize> {
     if !confirmed {
         return Err(DevPanelError::ConsentRequired(
             "Explicit confirmation required before moving files to Trash.".into(),
         ));
+    }
+    let home = directories::BaseDirs::new().map(|b| b.home_dir().to_owned());
+    for p in paths {
+        let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+        if canon.parent().is_none() {
+            return Err(DevPanelError::Security(
+                "Refusing to move filesystem root to Trash.".into(),
+            ));
+        }
+        if let Some(ref h) = home
+            && canon == h.canonicalize().unwrap_or_else(|_| h.clone())
+        {
+            return Err(DevPanelError::Security(
+                "Refusing to move your home directory to Trash.".into(),
+            ));
+        }
     }
     let mut count = 0usize;
     for p in paths {
@@ -382,5 +399,6 @@ mod tests {
         assert!(rep.empty_dirs.contains(&empty));
         assert!(rep.dev_caches.iter().any(|c| c.category == "node_modules"));
         assert!(!rep.treemap.is_empty());
+        assert!(trash_cleanup_paths(&[PathBuf::from("/")], true).is_err());
     }
 }

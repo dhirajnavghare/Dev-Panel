@@ -3,7 +3,7 @@ use devpanel_core::models::ServiceLifecycle;
 use devpanel_core::system::SystemServiceState;
 use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, Rect, RichText,
-    Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
+    Sense, Stroke, StrokeKind, Ui, WidgetInfo, WidgetType, pos2, vec2,
 };
 use std::f32::consts::TAU;
 
@@ -67,6 +67,9 @@ pub enum Icon {
     Info,
     Sparkle,
     Layers,
+    ArrowLeft,
+    ArrowRight,
+    ArrowUp,
 }
 
 /// Paints a crisp geometric vector icon inside `rect` using `color`.
@@ -461,6 +464,57 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
                 stroke,
             );
         }
+        Icon::ArrowLeft => {
+            painter.line_segment([pos2(c.x + r * 0.7, c.y), pos2(c.x - r * 0.7, c.y)], stroke);
+            painter.line_segment(
+                [
+                    pos2(c.x - r * 0.7, c.y),
+                    pos2(c.x - r * 0.05, c.y - r * 0.65),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x - r * 0.7, c.y),
+                    pos2(c.x - r * 0.05, c.y + r * 0.65),
+                ],
+                stroke,
+            );
+        }
+        Icon::ArrowRight => {
+            painter.line_segment([pos2(c.x - r * 0.7, c.y), pos2(c.x + r * 0.7, c.y)], stroke);
+            painter.line_segment(
+                [
+                    pos2(c.x + r * 0.7, c.y),
+                    pos2(c.x + r * 0.05, c.y - r * 0.65),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x + r * 0.7, c.y),
+                    pos2(c.x + r * 0.05, c.y + r * 0.65),
+                ],
+                stroke,
+            );
+        }
+        Icon::ArrowUp => {
+            painter.line_segment([pos2(c.x, c.y + r * 0.7), pos2(c.x, c.y - r * 0.7)], stroke);
+            painter.line_segment(
+                [
+                    pos2(c.x, c.y - r * 0.7),
+                    pos2(c.x - r * 0.65, c.y - r * 0.05),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x, c.y - r * 0.7),
+                    pos2(c.x + r * 0.65, c.y - r * 0.05),
+                ],
+                stroke,
+            );
+        }
         Icon::Sparkle => {
             let pts = [
                 pos2(c.x, c.y - s * 0.36),
@@ -514,7 +568,7 @@ pub fn nav_item(
     badge_color: Option<Color32>,
 ) -> egui::Response {
     let width = ui.available_width();
-    let height = 30.0;
+    let height = 27.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     resp.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, label));
 
@@ -585,13 +639,27 @@ pub fn nav_item(
         );
     }
 
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(RADIUS_SM),
+            Stroke::new(2.0, p.accent),
+            StrokeKind::Inside,
+        );
+    }
+
     resp
 }
 
 // === Buttons ===
 
 pub fn primary_button(ui: &mut Ui, p: &Palette, icon: Option<Icon>, label: &str) -> egui::Response {
-    styled_button(ui, icon, label, p.accent, p.accent, Color32::WHITE, None)
+    let hover = Color32::from_rgb(
+        p.accent_fill.r().saturating_add(14),
+        p.accent_fill.g().saturating_add(14),
+        p.accent_fill.b().saturating_add(14),
+    );
+    styled_button(ui, icon, label, p.accent_fill, hover, Color32::WHITE, None)
 }
 
 pub fn secondary_button(
@@ -632,18 +700,32 @@ pub fn icon_button(
     tooltip: &str,
     tint: Option<Color32>,
 ) -> egui::Response {
+    let enabled = ui.is_enabled();
     let size = vec2(28.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tooltip));
-    if resp.hovered() {
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, tooltip));
+    if enabled && resp.hovered() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(RADIUS_SM), p.bg_elevated);
     }
-    let col = tint.unwrap_or(if resp.hovered() {
+    if enabled && resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(RADIUS_SM),
+            Stroke::new(2.0, p.accent),
+            StrokeKind::Inside,
+        );
+    }
+    let base_col = tint.unwrap_or(if enabled && resp.hovered() {
         p.text_primary
     } else {
         p.text_secondary
     });
+    let col = if enabled {
+        base_col
+    } else {
+        base_col.linear_multiply(0.38)
+    };
     paint_icon(
         ui.painter(),
         Rect::from_center_size(rect.center(), vec2(14.5, 14.5)),
@@ -671,9 +753,12 @@ fn styled_button(
     let w = (galley.size().x + icon_w + 22.0).max(52.0);
     let h = 28.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
 
-    let bg = if resp.is_pointer_button_down_on() {
+    let bg = if !enabled {
+        fill.linear_multiply(0.45)
+    } else if resp.is_pointer_button_down_on() {
         hover_fill.linear_multiply(0.88)
     } else if resp.hovered() {
         hover_fill
@@ -682,7 +767,14 @@ fn styled_button(
     };
     ui.painter()
         .rect_filled(rect, CornerRadius::same(RADIUS_SM), bg);
-    if let Some(bc) = border {
+    if enabled && resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(RADIUS_SM),
+            Stroke::new(2.0, Color32::from_rgb(96, 165, 250)),
+            StrokeKind::Outside,
+        );
+    } else if let Some(bc) = border {
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(RADIUS_SM),
@@ -866,34 +958,46 @@ pub fn metric_tile(
     accent: Color32,
 ) {
     card(p).show(ui, |ui| {
-        ui.set_min_width(170.0);
-        ui.horizontal(|ui| {
-            let (ir, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
-            ui.painter().rect_filled(
-                ir,
-                CornerRadius::same(7),
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 28),
+        ui.set_min_height(96.0);
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+                ui.painter().rect_filled(
+                    ir,
+                    CornerRadius::same(7),
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 28),
+                );
+                paint_icon(
+                    ui.painter(),
+                    Rect::from_center_size(ir.center(), vec2(14.0, 14.0)),
+                    icon,
+                    accent,
+                );
+                ui.add(
+                    egui::Label::new(RichText::new(label).size(TEXT_META).color(p.text_muted))
+                        .truncate(),
+                );
+            });
+            ui.add_space(SPACE_SM);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(value)
+                        .size(21.0)
+                        .strong()
+                        .color(p.text_primary),
+                )
+                .truncate(),
             );
-            paint_icon(
-                ui.painter(),
-                Rect::from_center_size(ir.center(), vec2(15.0, 15.0)),
-                icon,
-                accent,
+            ui.add(
+                egui::Label::new(
+                    RichText::new(subtitle)
+                        .size(TEXT_CAPTION)
+                        .color(p.text_secondary),
+                )
+                .truncate(),
             );
-            ui.label(RichText::new(label).size(TEXT_META).color(p.text_muted));
         });
-        ui.add_space(SPACE_SM);
-        ui.label(
-            RichText::new(value)
-                .size(22.0)
-                .strong()
-                .color(p.text_primary),
-        );
-        ui.label(
-            RichText::new(subtitle)
-                .size(TEXT_META)
-                .color(p.text_secondary),
-        );
     });
 }
 
@@ -954,11 +1058,17 @@ pub fn empty_state(
                     .color(p.text_secondary),
             );
             ui.add_space(SPACE_LG);
+            let row_id = ui.id().with(title).with("empty_actions_w");
+            let prev_w = ui
+                .ctx()
+                .data(|d| d.get_temp::<f32>(row_id))
+                .unwrap_or(320.0);
+            let pad = ((ui.available_width() - prev_w) * 0.5).max(0.0);
             ui.horizontal(|ui| {
-                // Center action buttons cleanly
-                ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                    ui.horizontal(|ui| actions(ui));
-                });
+                ui.add_space(pad);
+                let inner = ui.horizontal(|ui| actions(ui)).response;
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(row_id, inner.rect.width()));
             });
             ui.add_space(SPACE_XL);
         });
@@ -1106,11 +1216,6 @@ pub fn time_greeting() -> &'static str {
     }
 }
 
-#[allow(dead_code)]
-pub fn _align_vec() -> Vec2 {
-    Vec2::ZERO
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1169,5 +1274,48 @@ mod tests {
         assert_eq!(format_bytes(5 * 1024 * 1024), "5 MB");
         assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.0 GB");
         assert!(!time_greeting().is_empty());
+    }
+
+    fn relative_lum(c: Color32) -> f64 {
+        let ch = |v: u8| {
+            let s = v as f64 / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+    }
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+        let (la, lb) = (relative_lum(a), relative_lum(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn dark_and_light_palettes_meet_wcag_aa_contrast() {
+        for dark in [true, false] {
+            let p = Palette::from_dark(dark);
+            for fg in [
+                p.text_primary,
+                p.text_secondary,
+                p.text_muted,
+                p.accent,
+                p.ok,
+                p.warn,
+                p.err,
+                p.info,
+            ] {
+                for bg in [p.bg_card, p.bg_canvas, p.bg_sidebar] {
+                    assert!(
+                        contrast_ratio(fg, bg) >= 4.5,
+                        "contrast failure (dark={dark}): {fg:?} on {bg:?} = {:.2}",
+                        contrast_ratio(fg, bg)
+                    );
+                }
+            }
+            assert!(contrast_ratio(Color32::WHITE, p.accent_fill) >= 4.5);
+        }
     }
 }

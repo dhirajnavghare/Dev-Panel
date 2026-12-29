@@ -19,9 +19,8 @@ use devpanel_core::clipboard::{ClipboardSettings, ClipboardStore};
 use devpanel_core::history::{DiscoveredProject, HistoryScanReport};
 use devpanel_core::lan::{LanActivationPlan, QrMatrix};
 use devpanel_core::models::{
-    ActionExecution, ActionStatus, CommandSource, CustomAction, EnvEntryView, LogEntry, LogStream,
-    Project, ProjectGroup, RestartPolicy, ServiceConfig, ServiceLifecycle, StartProfile,
-    SystemServiceDef, SystemServiceKind, ThemeMode,
+    ActionExecution, ActionStatus, CommandSource, EnvEntryView, LogEntry, LogStream, Project,
+    RestartPolicy, ServiceLifecycle, SystemServiceKind, ThemeMode,
 };
 use devpanel_core::process::LogQuery;
 use devpanel_core::runtime::{EngineCommand, EngineEvent, EngineHandle, EngineSnapshot};
@@ -29,7 +28,6 @@ use devpanel_core::shortcuts::ShortcutAction;
 use devpanel_core::system::{PortAvailability, PortListener};
 use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::time::Instant;
 use tokio::sync::mpsc::Receiver;
 
@@ -997,6 +995,13 @@ impl DevPanelApp {
         // Quick Command Palette trigger (Raycast style)
         let pal_resp =
             ui.allocate_response(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+        pal_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                true,
+                "Quick Search Command Palette",
+            )
+        });
         let pal_rect = pal_resp.rect;
         ui.painter().rect_filled(
             pal_rect,
@@ -1010,7 +1015,14 @@ impl DevPanelApp {
         ui.painter().rect_stroke(
             pal_rect,
             CornerRadius::same(7),
-            Stroke::new(1.0, p.border),
+            Stroke::new(
+                if pal_resp.has_focus() { 2.0 } else { 1.0 },
+                if pal_resp.has_focus() {
+                    p.accent
+                } else {
+                    p.border
+                },
+            ),
             egui::StrokeKind::Inside,
         );
         crate::design_system::paint_icon(
@@ -1046,301 +1058,317 @@ impl DevPanelApp {
         }
 
         ui.add_space(SPACE_MD);
-        ui.label(
-            RichText::new("NAVIGATION")
-                .size(TEXT_CAPTION)
-                .strong()
-                .color(p.text_muted),
-        );
-        ui.add_space(SPACE_XS);
 
-        let running_badge = (counts.running > 0).then(|| counts.running.to_string());
-        let project_badge = (counts.total_projects > 0).then(|| counts.total_projects.to_string());
-        let port_badge = (counts.port_conflicts > 0).then(|| format!("{}!", counts.port_conflicts));
-        let issue_badge = (counts.issues > 0).then(|| format!("{}!", counts.issues));
-
-        if nav_item(
-            ui,
-            p,
-            Icon::Overview,
-            "Overview",
-            self.active_view == NavView::Overview,
-            None,
-            None,
-        )
-        .on_hover_text("Dashboard & quick actions (Cmd+1)")
-        .clicked()
-        {
-            self.active_view = NavView::Overview;
-        }
-        if nav_item(
-            ui,
-            p,
-            Icon::Projects,
-            "Projects",
-            self.active_view == NavView::Projects,
-            project_badge.as_deref(),
-            Some(p.text_muted),
-        )
-        .on_hover_text("Manage & discover local projects (Cmd+2)")
-        .clicked()
-        {
-            self.active_view = NavView::Projects;
-        }
-        if nav_item(
-            ui,
-            p,
-            Icon::Services,
-            "Services",
-            self.active_view == NavView::Services,
-            running_badge.as_deref(),
-            Some(p.ok),
-        )
-        .on_hover_text("All project services, system DBs, Docker & logs (Cmd+3)")
-        .clicked()
-        {
-            self.active_view = NavView::Services;
-            if self.services_tab == ServicesTab::LiveLogs {
-                self.fetch_merged_logs_now();
-            }
-        }
-        if nav_item(
-            ui,
-            p,
-            Icon::Ports,
-            "Ports",
-            self.active_view == NavView::Ports,
-            port_badge.as_deref(),
-            Some(p.err),
-        )
-        .on_hover_text("Inspect listening ports & resolve conflicts (Cmd+4)")
-        .clicked()
-        {
-            self.active_view = NavView::Ports;
-            let _ = self.engine.send(EngineCommand::RefreshPorts);
-        }
-        if nav_item(
-            ui,
-            p,
-            Icon::Activity,
-            "Activity",
-            self.active_view == NavView::Activity,
-            issue_badge.as_deref(),
-            Some(p.err),
-        )
-        .on_hover_text("Event history & Environment Health Doctor (Cmd+5)")
-        .clicked()
-        {
-            self.active_view = NavView::Activity;
-        }
-        ui.add_space(SPACE_SM);
-        ui.label(
-            RichText::new("PRODUCTIVITY")
-                .size(TEXT_CAPTION)
-                .strong()
-                .color(p.text_muted),
-        );
-        if nav_item(
-            ui,
-            p,
-            Icon::Search,
-            "Quick Launcher",
-            self.launcher.open,
-            Some("⌥␣"),
-            Some(p.accent),
-        )
-        .on_hover_text("Global fuzzy launcher (Option+Space)")
-        .clicked()
-        {
-            self.launcher.open = true;
-            self.launcher.query.clear();
-            self.launcher.selected_idx = 0;
-        }
-        if nav_item(
-            ui,
-            p,
-            Icon::Folder,
-            "Files",
-            self.active_view == NavView::Files,
-            None,
-            None,
-        )
-        .on_hover_text("Windows Explorer-style file manager (Cmd+Shift+E)")
-        .clicked()
-        {
-            self.active_view = NavView::Files;
-        }
-        if nav_item(
-            ui,
-            p,
-            Icon::Layers,
-            "Workspaces",
-            self.active_view == NavView::Workspaces,
-            None,
-            None,
-        )
-        .on_hover_text("Launch coordinated apps, projects, and URLs")
-        .clicked()
-        {
-            self.active_view = NavView::Workspaces;
-        }
-        let clip_badge = (!self.clipboard_store.items.is_empty())
-            .then(|| self.clipboard_store.items.len().to_string());
-        if nav_item(
-            ui,
-            p,
-            Icon::Copy,
-            "Clipboard",
-            self.active_view == NavView::Clipboard,
-            clip_badge.as_deref(),
-            Some(p.text_muted),
-        )
-        .on_hover_text("Clipboard history & snippets (Option+Shift+Space)")
-        .clicked()
-        {
-            self.active_view = NavView::Clipboard;
-        }
-        if nav_item(
-            ui,
-            p,
-            Icon::Sparkle,
-            "Apps",
-            self.active_view == NavView::Apps,
-            None,
-            None,
-        )
-        .on_hover_text("Installed apps & safe Trash uninstaller")
-        .clicked()
-        {
-            self.active_view = NavView::Apps;
-        }
-
-        ui.add_space(SPACE_SM);
-        ui.label(
-            RichText::new("SYSTEM & TOOLS")
-                .size(TEXT_CAPTION)
-                .strong()
-                .color(p.text_muted),
-        );
-        if nav_item(
-            ui,
-            p,
-            Icon::Cpu,
-            "Processes",
-            self.active_view == NavView::Processes,
-            None,
-            None,
-        )
-        .on_hover_text("Activity Monitor-style process manager (Cmd+Shift+P)")
-        .clicked()
-        {
-            self.active_view = NavView::Processes;
-            self.monitor_state.refresh_processes();
-        }
-        if nav_item(
-            ui,
-            p,
-            Icon::Wrench,
-            "Environment",
-            self.active_view == NavView::Environment,
-            None,
-            None,
-        )
-        .on_hover_text("Java, Node, PHP, Rust toolchains & PATH")
-        .clicked()
-        {
-            self.active_view = NavView::Environment;
-        }
-        if nav_item(
-            ui,
-            p,
-            Icon::Overview,
-            "Storage",
-            self.active_view == NavView::Storage,
-            None,
-            None,
-        )
-        .on_hover_text("Disk analyzer, treemap, duplicates & dev caches")
-        .clicked()
-        {
-            self.active_view = NavView::Storage;
-        }
-        if nav_item(
-            ui,
-            p,
-            Icon::Edit,
-            "File Utilities",
-            self.active_view == NavView::FileUtils,
-            None,
-            None,
-        )
-        .on_hover_text("Diff, hashes, batch rename, ZIP/TAR, folder sync")
-        .clicked()
-        {
-            self.active_view = NavView::FileUtils;
-        }
-        if nav_item(
-            ui,
-            p,
-            Icon::Shield,
-            "System Utilities",
-            self.active_view == NavView::SystemUtils,
-            None,
-            None,
-        )
-        .on_hover_text("Network, DNS, hosts, certificates, SSH, disks")
-        .clicked()
-        {
-            self.active_view = NavView::SystemUtils;
-        }
-        if nav_item(
-            ui,
-            p,
-            Icon::Settings,
-            "Settings",
-            self.active_view == NavView::Settings,
-            None,
-            None,
-        )
-        .on_hover_text("Preferences, shortcuts, permissions, runtimes & MCP (Cmd+6 / Cmd+,)")
-        .clicked()
-        {
-            self.active_view = NavView::Settings;
-        }
-
-        // Start Profiles quick launch
-        if let Some(snap) = self.snap.clone()
-            && !snap.profiles.is_empty()
-        {
-            ui.add_space(SPACE_LG);
-            ui.horizontal(|ui| {
+        // Scrollable navigation body so the sidebar never clips on compact heights (e.g. 620pt).
+        let footer_reserve = if counts.unapproved > 0 { 64.0 } else { 42.0 };
+        let nav_height = (ui.available_height() - footer_reserve).max(120.0);
+        egui::ScrollArea::vertical()
+            .id_salt("sidebar_nav_scroll")
+            .auto_shrink([false, false])
+            .max_height(nav_height)
+            .show(ui, |ui| {
                 ui.label(
-                    RichText::new("PROFILES")
+                    RichText::new("NAVIGATION")
                         .size(TEXT_CAPTION)
                         .strong()
                         .color(p.text_muted),
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icon_button(ui, p, Icon::Plus, "Create Start Profile", None).clicked() {
-                        self.profile_modal_open = true;
-                    }
-                });
-            });
-            for prof in snap.profiles.iter().take(4) {
-                if nav_item(ui, p, Icon::Play, &prof.name, false, None, None)
-                    .on_hover_text(
-                        prof.description
-                            .as_deref()
-                            .unwrap_or("Launch start profile"),
-                    )
-                    .clicked()
+                ui.add_space(SPACE_XS);
+
+                let running_badge = (counts.running > 0).then(|| counts.running.to_string());
+                let project_badge =
+                    (counts.total_projects > 0).then(|| counts.total_projects.to_string());
+                let port_badge =
+                    (counts.port_conflicts > 0).then(|| format!("{}!", counts.port_conflicts));
+                let issue_badge = (counts.issues > 0).then(|| format!("{}!", counts.issues));
+
+                if nav_item(
+                    ui,
+                    p,
+                    Icon::Overview,
+                    "Overview",
+                    self.active_view == NavView::Overview,
+                    None,
+                    None,
+                )
+                .on_hover_text("Dashboard & quick actions (Cmd+1)")
+                .clicked()
                 {
-                    let _ = self.engine.send(EngineCommand::StartProfile {
-                        profile_id: prof.id.clone(),
-                    });
+                    self.active_view = NavView::Overview;
                 }
-            }
-        }
+                if nav_item(
+                    ui,
+                    p,
+                    Icon::Projects,
+                    "Projects",
+                    self.active_view == NavView::Projects,
+                    project_badge.as_deref(),
+                    Some(p.text_muted),
+                )
+                .on_hover_text("Manage & discover local projects (Cmd+2)")
+                .clicked()
+                {
+                    self.active_view = NavView::Projects;
+                }
+                if nav_item(
+                    ui,
+                    p,
+                    Icon::Services,
+                    "Services",
+                    self.active_view == NavView::Services,
+                    running_badge.as_deref(),
+                    Some(p.ok),
+                )
+                .on_hover_text("All project services, system DBs, Docker & logs (Cmd+3)")
+                .clicked()
+                {
+                    self.active_view = NavView::Services;
+                    if self.services_tab == ServicesTab::LiveLogs {
+                        self.fetch_merged_logs_now();
+                    }
+                }
+                if nav_item(
+                    ui,
+                    p,
+                    Icon::Ports,
+                    "Ports",
+                    self.active_view == NavView::Ports,
+                    port_badge.as_deref(),
+                    Some(p.err),
+                )
+                .on_hover_text("Inspect listening ports & resolve conflicts (Cmd+4)")
+                .clicked()
+                {
+                    self.active_view = NavView::Ports;
+                    let _ = self.engine.send(EngineCommand::RefreshPorts);
+                }
+                if nav_item(
+                    ui,
+                    p,
+                    Icon::Activity,
+                    "Activity",
+                    self.active_view == NavView::Activity,
+                    issue_badge.as_deref(),
+                    Some(p.err),
+                )
+                .on_hover_text("Event history & Environment Health Doctor (Cmd+5)")
+                .clicked()
+                {
+                    self.active_view = NavView::Activity;
+                }
+                ui.add_space(SPACE_SM);
+                ui.label(
+                    RichText::new("PRODUCTIVITY")
+                        .size(TEXT_CAPTION)
+                        .strong()
+                        .color(p.text_muted),
+                );
+                if nav_item(
+                    ui,
+                    p,
+                    Icon::Search,
+                    "Quick Launcher",
+                    self.launcher.open,
+                    Some("⌥␣"),
+                    Some(p.accent),
+                )
+                .on_hover_text("Global fuzzy launcher (Option+Space)")
+                .clicked()
+                {
+                    self.launcher.open = true;
+                    self.launcher.query.clear();
+                    self.launcher.selected_idx = 0;
+                }
+                if nav_item(
+                    ui,
+                    p,
+                    Icon::Folder,
+                    "Files",
+                    self.active_view == NavView::Files,
+                    None,
+                    None,
+                )
+                .on_hover_text("Windows Explorer-style file manager (Cmd+Shift+E)")
+                .clicked()
+                {
+                    self.active_view = NavView::Files;
+                }
+                if nav_item(
+                    ui,
+                    p,
+                    Icon::Layers,
+                    "Workspaces",
+                    self.active_view == NavView::Workspaces,
+                    None,
+                    None,
+                )
+                .on_hover_text("Launch coordinated apps, projects, and URLs")
+                .clicked()
+                {
+                    self.active_view = NavView::Workspaces;
+                }
+                let clip_badge = (!self.clipboard_store.items.is_empty())
+                    .then(|| self.clipboard_store.items.len().to_string());
+                if nav_item(
+                    ui,
+                    p,
+                    Icon::Copy,
+                    "Clipboard",
+                    self.active_view == NavView::Clipboard,
+                    clip_badge.as_deref(),
+                    Some(p.text_muted),
+                )
+                .on_hover_text("Clipboard history & snippets (Option+Shift+Space)")
+                .clicked()
+                {
+                    self.active_view = NavView::Clipboard;
+                }
+                if nav_item(
+                    ui,
+                    p,
+                    Icon::Sparkle,
+                    "Apps",
+                    self.active_view == NavView::Apps,
+                    None,
+                    None,
+                )
+                .on_hover_text("Installed apps & safe Trash uninstaller")
+                .clicked()
+                {
+                    self.active_view = NavView::Apps;
+                }
+
+                ui.add_space(SPACE_SM);
+                ui.label(
+                    RichText::new("SYSTEM & TOOLS")
+                        .size(TEXT_CAPTION)
+                        .strong()
+                        .color(p.text_muted),
+                );
+                if nav_item(
+                    ui,
+                    p,
+                    Icon::Cpu,
+                    "Processes",
+                    self.active_view == NavView::Processes,
+                    None,
+                    None,
+                )
+                .on_hover_text("Activity Monitor-style process manager (Cmd+Shift+P)")
+                .clicked()
+                {
+                    self.active_view = NavView::Processes;
+                    self.monitor_state.refresh_processes();
+                }
+                if nav_item(
+                    ui,
+                    p,
+                    Icon::Wrench,
+                    "Environment",
+                    self.active_view == NavView::Environment,
+                    None,
+                    None,
+                )
+                .on_hover_text("Java, Node, PHP, Rust toolchains & PATH")
+                .clicked()
+                {
+                    self.active_view = NavView::Environment;
+                }
+                if nav_item(
+                    ui,
+                    p,
+                    Icon::Overview,
+                    "Storage",
+                    self.active_view == NavView::Storage,
+                    None,
+                    None,
+                )
+                .on_hover_text("Disk analyzer, treemap, duplicates & dev caches")
+                .clicked()
+                {
+                    self.active_view = NavView::Storage;
+                }
+                if nav_item(
+                    ui,
+                    p,
+                    Icon::Edit,
+                    "File Utilities",
+                    self.active_view == NavView::FileUtils,
+                    None,
+                    None,
+                )
+                .on_hover_text("Diff, hashes, batch rename, ZIP/TAR, folder sync")
+                .clicked()
+                {
+                    self.active_view = NavView::FileUtils;
+                }
+                if nav_item(
+                    ui,
+                    p,
+                    Icon::Shield,
+                    "System Utilities",
+                    self.active_view == NavView::SystemUtils,
+                    None,
+                    None,
+                )
+                .on_hover_text("Network, DNS, hosts, certificates, SSH, disks")
+                .clicked()
+                {
+                    self.active_view = NavView::SystemUtils;
+                }
+                if nav_item(
+                    ui,
+                    p,
+                    Icon::Settings,
+                    "Settings",
+                    self.active_view == NavView::Settings,
+                    None,
+                    None,
+                )
+                .on_hover_text(
+                    "Preferences, shortcuts, permissions, runtimes & MCP (Cmd+6 / Cmd+,)",
+                )
+                .clicked()
+                {
+                    self.active_view = NavView::Settings;
+                }
+
+                // Start Profiles quick launch
+                if let Some(snap) = self.snap.clone()
+                    && !snap.profiles.is_empty()
+                {
+                    ui.add_space(SPACE_LG);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("PROFILES")
+                                .size(TEXT_CAPTION)
+                                .strong()
+                                .color(p.text_muted),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon_button(ui, p, Icon::Plus, "Create Start Profile", None)
+                                .clicked()
+                            {
+                                self.profile_modal_open = true;
+                            }
+                        });
+                    });
+                    for prof in snap.profiles.iter().take(4) {
+                        if nav_item(ui, p, Icon::Play, &prof.name, false, None, None)
+                            .on_hover_text(
+                                prof.description
+                                    .as_deref()
+                                    .unwrap_or("Launch start profile"),
+                            )
+                            .clicked()
+                        {
+                            let _ = self.engine.send(EngineCommand::StartProfile {
+                                profile_id: prof.id.clone(),
+                            });
+                        }
+                    }
+                }
+            }); // end sidebar_nav_scroll
 
         // Pinned footer: Quick Add Project + subtle status
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
@@ -1630,15 +1658,4 @@ impl DevPanelApp {
                 });
             });
     }
-}
-
-#[allow(dead_code)]
-pub fn _ui_type_anchors(
-    _g: ProjectGroup,
-    _pr: StartProfile,
-    _d: SystemServiceDef,
-    _a: CustomAction,
-    _s: ServiceConfig,
-    _p: PathBuf,
-) {
 }

@@ -140,12 +140,13 @@ pub fn launch_app(app_or_path: &str) -> Result<()> {
 
 /// Opens a URL in the default browser cleanly without a shell.
 pub fn open_url(url: &str) -> Result<()> {
-    if !(url.starts_with("http://")
-        || url.starts_with("https://")
-        || url.starts_with("x-apple.systempreferences:"))
+    if url.chars().any(char::is_control)
+        || !(url.starts_with("http://")
+            || url.starts_with("https://")
+            || url.starts_with("x-apple.systempreferences:"))
     {
         return Err(DevPanelError::Security(format!(
-            "Refusing to open unsupported URL scheme: {url}"
+            "Refusing to open unsupported or invalid URL: {url}"
         )));
     }
     spawn_detached("/usr/bin/open", &[url])

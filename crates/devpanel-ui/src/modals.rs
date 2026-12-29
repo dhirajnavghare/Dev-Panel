@@ -307,9 +307,11 @@ fn render_command_palette(app: &mut DevPanelApp, ctx: &egui::Context, p: &Palett
                     egui::TextEdit::singleline(&mut app.cmd_palette_query)
                         .hint_text("Type a command, screen, project, or service…")
                         .frame(egui::Frame::NONE)
-                        .desired_width(ui.available_width() - 44.0),
+                        .desired_width((ui.available_width() - 44.0).max(120.0)),
                 );
-                te.request_focus();
+                if ctx.memory(|m| m.focused().is_none()) {
+                    te.request_focus();
+                }
                 kbd_chip(ui, p, "Esc");
             });
             ui.add_space(SPACE_XS);

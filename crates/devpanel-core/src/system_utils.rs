@@ -248,20 +248,48 @@ pub fn format_hosts_preview(entries: &[HostEntry]) -> String {
             .to_string(),
     ];
     for e in entries {
+        let ip = e.ip.trim();
+        // Skip invalid IP literals to block newline/line injection.
+        if ip.parse::<std::net::IpAddr>().is_err() {
+            continue;
+        }
+        let clean_hosts = e
+            .hostnames
+            .split_whitespace()
+            .filter(|h| !h.chars().any(|c| c.is_control() || c == '#'))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if clean_hosts.is_empty() {
+            continue;
+        }
         let prefix = if e.enabled { "" } else { "# " };
         let c = e
             .comment
             .as_deref()
-            .map(|x| format!(" # {x}"))
+            .map(|x| x.replace(['\r', '\n', '\0'], " "))
+            .filter(|x| !x.trim().is_empty())
+            .map(|x| format!(" # {}", x.trim()))
             .unwrap_or_default();
-        lines.push(format!("{prefix}{}\t{}{c}", e.ip, e.hostnames));
+        lines.push(format!("{prefix}{ip}\t{clean_hosts}{c}"));
     }
     lines.join("\n")
 }
 
 /// Inspects public X.509 certificate metadata (PEM/DER). **Refuses private key blocks.**
 pub fn inspect_certificate_file(path: &Path) -> Result<String> {
-    let raw = fs::read_to_string(path).unwrap_or_default();
+    if !path.is_file() {
+        return Err(DevPanelError::Validation(format!(
+            "Certificate path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    // Bound text scan to 256 KiB to avoid reading huge files into memory.
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let _ = fs::File::open(path)?
+        .take(256 * 1024)
+        .read_to_end(&mut buf)?;
+    let raw = String::from_utf8_lossy(&buf);
     if raw.contains("PRIVATE KEY") {
         return Err(DevPanelError::Security(
             "Refusing to read a file containing private key material.".into(),
@@ -391,5 +419,24 @@ mod tests {
         )
         .unwrap();
         assert!(inspect_certificate_file(&key_file).is_err());
+
+        // Hosts preview rejects invalid IP literals and strips newlines/control chars.
+        let prev = format_hosts_preview(&[
+            HostEntry {
+                ip: "127.0.0.1".into(),
+                hostnames: "good.local\n1.2.3.4 evil.com".into(),
+                comment: Some("ok\n# injected".into()),
+                enabled: true,
+            },
+            HostEntry {
+                ip: "not-an-ip".into(),
+                hostnames: "bad.local".into(),
+                comment: None,
+                enabled: true,
+            },
+        ]);
+        assert!(!prev.contains("bad.local"));
+        assert!(!prev.contains("\n1.2.3.4"));
+        assert!(prev.contains("127.0.0.1\tgood.local 1.2.3.4 evil.com # ok # injected"));
     }
 }

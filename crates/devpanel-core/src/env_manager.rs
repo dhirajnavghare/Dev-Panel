@@ -184,20 +184,28 @@ impl UserEnvOverrides {
         atomic_write_file(path, body.as_bytes(), 0o600)
     }
 
-    /// Generates an explicit shell-export preview block before writing anywhere.
+    /// Generates an explicit POSIX-safe shell-export preview block before writing anywhere.
+    /// Uses single-quoting so `$`, backticks, quotes, and command substitution cannot execute.
     pub fn preview_shell_block(&self) -> String {
         let mut lines = vec!["# >>> DevPanel managed environment >>>".to_string()];
         if !self.path_prepend.is_empty() {
             let joined = self.path_prepend.join(":");
-            lines.push(format!("export PATH=\"{joined}:$PATH\""));
+            let quoted = shell_single_quote(&joined);
+            lines.push(format!("export PATH={quoted}:\"$PATH\""));
         }
         for (k, v) in &self.vars {
-            let safe_v = v.replace('\\', "\\\\").replace('"', "\\\"");
-            lines.push(format!("export {k}=\"{safe_v}\""));
+            let quoted = shell_single_quote(v);
+            lines.push(format!("export {k}={quoted}"));
         }
         lines.push("# <<< DevPanel managed environment <<<".to_string());
         lines.join("\n")
     }
+}
+
+/// Quotes a string safely for POSIX shells (`sh`/`zsh`/`bash`) preventing `$()` and backtick expansion.
+fn shell_single_quote(value: &str) -> String {
+    let sanitized = value.replace(['\r', '\n', '\0'], "");
+    format!("'{}'", sanitized.replace('\'', "'\\''"))
 }
 
 pub fn validate_env_key(key: &str) -> Result<()> {
@@ -309,8 +317,14 @@ mod tests {
         let bak = write_shell_block_with_backup(&profile, &backups, &ov, true).unwrap();
         assert!(bak.exists());
         let updated = std::fs::read_to_string(&profile).unwrap();
-        assert!(updated.contains("JAVA_HOME=\"/opt/jdk\""));
+        assert!(updated.contains("export JAVA_HOME='/opt/jdk'"));
         assert!(updated.contains("export FOO=bar"));
+
+        // Verify shell command substitution chars are safely single-quoted.
+        ov.vars
+            .insert("SAFE".into(), "$(whoami) `id` 'quoted'\nINJECT".into());
+        let preview = ov.preview_shell_block();
+        assert!(preview.contains("export SAFE='$(whoami) `id` '\\''quoted'\\''INJECT'"));
 
         let mut l = BTreeMap::new();
         let mut r = BTreeMap::new();

@@ -57,11 +57,14 @@ pub struct MonitorState {
 
     pub env_tab: EnvTab,
     pub env_audit: Option<DevEnvAudit>,
+    pub env_rx: Option<Receiver<DevEnvAudit>>,
     pub env_overrides: UserEnvOverrides,
     pub env_loaded: bool,
     pub new_env_key: String,
     pub new_env_val: String,
     pub show_shell_preview: bool,
+    pub compare_left_idx: usize,
+    pub compare_right_idx: usize,
 
     pub storage_root: String,
     pub storage_depth: usize,
@@ -88,11 +91,14 @@ impl Default for MonitorState {
             confirm_kill: None,
             env_tab: EnvTab::Tools,
             env_audit: None,
+            env_rx: None,
             env_overrides: UserEnvOverrides::default(),
             env_loaded: false,
             new_env_key: String::new(),
             new_env_val: String::new(),
             show_shell_preview: false,
+            compare_left_idx: 0,
+            compare_right_idx: 1,
             storage_root: home,
             storage_depth: 6,
             storage_tab: StorageTab::Overview,
@@ -108,6 +114,27 @@ impl MonitorState {
     pub fn refresh_processes(&mut self) {
         self.processes = list_processes(&mut self.sys);
         self.proc_loaded = true;
+    }
+
+    fn start_env_audit(&mut self) {
+        if self.env_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let env = LoginShellEnv::capture(None);
+            let _ = tx.send(audit_dev_environment(&env));
+        });
+        self.env_rx = Some(rx);
+    }
+
+    fn poll_env_audit(&mut self) {
+        if let Some(ref rx) = self.env_rx
+            && let Ok(audit) = rx.try_recv()
+        {
+            self.env_audit = Some(audit);
+            self.env_rx = None;
+        }
     }
 
     fn poll_storage(&mut self) {
@@ -358,9 +385,9 @@ pub fn render_processes(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
 // =========================================================================
 
 pub fn render_environment(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
+    app.monitor_state.poll_env_audit();
     if !app.monitor_state.env_loaded {
-        let env = LoginShellEnv::capture(None);
-        app.monitor_state.env_audit = Some(audit_dev_environment(&env));
+        app.monitor_state.start_env_audit();
         if let Some(ref snap) = app.snap {
             app.monitor_state.env_overrides =
                 UserEnvOverrides::load(&snap.paths.env_overrides_file);
@@ -368,7 +395,7 @@ pub fn render_environment(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
         app.monitor_state.env_loaded = true;
     }
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         segmented_tabs(
             ui,
             p,
@@ -381,9 +408,15 @@ pub fn render_environment(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
             ],
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if secondary_button(ui, p, Some(Icon::Refresh), "Re-audit").clicked() {
-                let env = LoginShellEnv::capture(None);
-                app.monitor_state.env_audit = Some(audit_dev_environment(&env));
+            if app.monitor_state.env_rx.is_some() {
+                ui.spinner();
+                ui.label(
+                    RichText::new("Auditing…")
+                        .size(TEXT_META)
+                        .color(p.text_muted),
+                );
+            } else if secondary_button(ui, p, Some(Icon::Refresh), "Re-audit").clicked() {
+                app.monitor_state.start_env_audit();
             }
         });
     });
@@ -391,6 +424,14 @@ pub fn render_environment(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
     ui.add_space(SPACE_SM);
 
     let Some(audit) = app.monitor_state.env_audit.clone() else {
+        card(p).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    "Capturing login shell and auditing Java, Node.js, PHP, Rust, Git, and Docker…",
+                );
+            });
+        });
         return;
     };
 
@@ -601,6 +642,38 @@ pub fn render_environment(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                 if let Some(ref snap) = app.snap
                     && snap.projects.len() >= 2
                 {
+                    let len = snap.projects.len();
+                    app.monitor_state.compare_left_idx =
+                        app.monitor_state.compare_left_idx.min(len - 1);
+                    app.monitor_state.compare_right_idx =
+                        app.monitor_state.compare_right_idx.min(len - 1);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Left:").size(TEXT_META).color(p.text_muted));
+                        egui::ComboBox::from_id_salt("cmp_left_proj")
+                            .selected_text(&snap.projects[app.monitor_state.compare_left_idx].name)
+                            .show_ui(ui, |ui| {
+                                for (i, pr) in snap.projects.iter().enumerate() {
+                                    ui.selectable_value(
+                                        &mut app.monitor_state.compare_left_idx,
+                                        i,
+                                        &pr.name,
+                                    );
+                                }
+                            });
+                        ui.label(RichText::new("Right:").size(TEXT_META).color(p.text_muted));
+                        egui::ComboBox::from_id_salt("cmp_right_proj")
+                            .selected_text(&snap.projects[app.monitor_state.compare_right_idx].name)
+                            .show_ui(ui, |ui| {
+                                for (i, pr) in snap.projects.iter().enumerate() {
+                                    ui.selectable_value(
+                                        &mut app.monitor_state.compare_right_idx,
+                                        i,
+                                        &pr.name,
+                                    );
+                                }
+                            });
+                    });
+                    ui.add_space(SPACE_XS);
                     let collect_env = |pr: &devpanel_core::models::Project| {
                         let mut m = BTreeMap::new();
                         for s in &pr.services {
@@ -610,13 +683,12 @@ pub fn render_environment(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                         }
                         m
                     };
-                    let rows = compare_env_maps(
-                        &collect_env(&snap.projects[0]),
-                        &collect_env(&snap.projects[1]),
-                    );
+                    let pl = &snap.projects[app.monitor_state.compare_left_idx];
+                    let pr = &snap.projects[app.monitor_state.compare_right_idx];
+                    let rows = compare_env_maps(&collect_env(pl), &collect_env(pr));
                     if rows.is_empty() {
                         ui.label(
-                            "No explicit inline env overrides found in the first two projects.",
+                            "No explicit inline env overrides found in the selected projects.",
                         );
                     } else {
                         egui::Grid::new("env_cmp_grid")
@@ -624,8 +696,8 @@ pub fn render_environment(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                             .num_columns(3)
                             .show(ui, |ui| {
                                 ui.label(RichText::new("Key").strong());
-                                ui.label(RichText::new(&snap.projects[0].name).strong());
-                                ui.label(RichText::new(&snap.projects[1].name).strong());
+                                ui.label(RichText::new(&pl.name).strong());
+                                ui.label(RichText::new(&pr.name).strong());
                                 ui.end_row();
                                 for r in rows {
                                     ui.label(RichText::new(&r.key).monospace());

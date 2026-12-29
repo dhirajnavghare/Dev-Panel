@@ -252,6 +252,26 @@ pub fn uninstall_to_trash(
     include_app_bundle: bool,
     confirmed: bool,
 ) -> Result<usize> {
+    let home = directories::BaseDirs::new()
+        .map(|b| b.home_dir().to_owned())
+        .ok_or_else(|| DevPanelError::Io(std::io::Error::other("Home directory unavailable")))?;
+    uninstall_to_trash_in_home(
+        app,
+        selected_leftovers,
+        include_app_bundle,
+        confirmed,
+        &home,
+    )
+}
+
+/// Defense-in-depth variant verifying every leftover path resides strictly under `home/Library/`.
+pub fn uninstall_to_trash_in_home(
+    app: &InstalledApp,
+    selected_leftovers: &[PathBuf],
+    include_app_bundle: bool,
+    confirmed: bool,
+    home: &Path,
+) -> Result<usize> {
     if !confirmed {
         return Err(DevPanelError::ConsentRequired(
             "Explicit confirmation is required before moving an application to Trash.".into(),
@@ -262,13 +282,20 @@ pub fn uninstall_to_trash(
             "Refusing to remove a built-in macOS system application.".into(),
         ));
     }
+    let lib_root = home.join("Library");
+    // Validate all leftover paths strictly before trashing anything.
+    let mut safe_leftovers = Vec::with_capacity(selected_leftovers.len());
+    for path in selected_leftovers {
+        let safe = crate::security::path_safety::resolve_within_root(&lib_root, path)?;
+        safe_leftovers.push(safe);
+    }
     let mut moved = 0usize;
     if include_app_bundle {
         move_to_trash(&app.path)?;
         moved += 1;
     }
-    for path in selected_leftovers {
-        move_to_trash(path)?;
+    for path in safe_leftovers {
+        move_to_trash(&path)?;
         moved += 1;
     }
     Ok(moved)
@@ -307,5 +334,15 @@ mod tests {
         let found = find_app_leftovers_in_home(&app, home);
         assert_eq!(found.len(), 2);
         assert!(found.iter().all(|l| !l.path.starts_with(&docs)));
+
+        // Defense-in-depth: refuse leftover path outside ~/Library/.
+        let err = uninstall_to_trash_in_home(
+            &app,
+            &[docs.join("com.example.demo.txt")],
+            false,
+            true,
+            home,
+        );
+        assert!(err.is_err());
     }
 }
