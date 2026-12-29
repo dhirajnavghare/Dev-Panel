@@ -37,7 +37,8 @@ pub const EXPECTED_BUNDLE_ID: &str = "com.devpanel.app";
 /// Pinned Ed25519 public key (64 hex chars / 32 bytes) set by the repository maintainer
 /// once the signing keypair is created via `cargo run -p devpanel-core --example update_signer -- keygen`.
 /// Empty string disables automatic installation until pinned (manual GitHub Release link remains active).
-pub const OFFICIAL_UPDATE_PUBKEY_HEX: &str = "";
+pub const OFFICIAL_UPDATE_PUBKEY_HEX: &str =
+    "2ce3295d95c9b7c2a1734f03c12e20c48c563f023ae2c92a9859fdaf6b0a12c3";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateAsset {
