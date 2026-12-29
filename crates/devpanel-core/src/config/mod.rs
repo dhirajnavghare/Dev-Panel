@@ -7,7 +7,7 @@ use crate::models::{
 };
 use directories::BaseDirs;
 use migrations::{builtin_migrations, migrate_toml_text, write_backup_file};
-use rand::RngCore;
+use rand::Rng;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::fs::{self, File};
