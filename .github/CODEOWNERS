@@ -1,0 +1,5 @@
+# Default owners for DevPanel
+* @dhirajnavghare
+/crates/devpanel-core/src/security/ @dhirajnavghare
+/.github/ @dhirajnavghare
+/SECURITY.md @dhirajnavghare

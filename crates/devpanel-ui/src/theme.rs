@@ -1,6 +1,10 @@
-use devpanel_core::models::{LogStream, ServiceLifecycle, StyledSpan, ThemeMode};
-use devpanel_core::system::SystemServiceState;
-use egui::{Color32, CornerRadius, FontId, RichText, Stroke, TextFormat, Visuals, text::LayoutJob};
+use crate::design_system::{RADIUS_LG, RADIUS_SM, TEXT_BODY, TEXT_CAPTION, TEXT_MONO};
+use devpanel_core::models::{LogStream, StyledSpan, ThemeMode};
+use egui::{
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextFormat,
+    TextStyle, Visuals, text::LayoutJob,
+};
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -8,9 +12,11 @@ pub struct Palette {
     pub bg_canvas: Color32,
     pub bg_sidebar: Color32,
     pub bg_card: Color32,
+    pub bg_elevated: Color32,
     pub bg_input: Color32,
     pub bg_drawer: Color32,
     pub border: Color32,
+    pub border_strong: Color32,
     pub text_primary: Color32,
     pub text_secondary: Color32,
     pub text_muted: Color32,
@@ -23,22 +29,32 @@ pub struct Palette {
 }
 
 impl Palette {
-    pub fn for_mode(mode: ThemeMode) -> Self {
-        let dark = !matches!(mode, ThemeMode::Light);
+    pub fn resolve(mode: ThemeMode, system_dark: bool) -> Self {
+        let dark = match mode {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::System => system_dark,
+        };
+        Self::from_dark(dark)
+    }
+
+    pub fn from_dark(dark: bool) -> Self {
         if dark {
             Self {
                 dark: true,
-                bg_canvas: Color32::from_rgb(20, 22, 27),
-                bg_sidebar: Color32::from_rgb(25, 28, 35),
-                bg_card: Color32::from_rgb(31, 35, 44),
-                bg_input: Color32::from_rgb(24, 27, 34),
-                bg_drawer: Color32::from_rgb(17, 19, 24),
-                border: Color32::from_rgb(48, 54, 68),
-                text_primary: Color32::from_rgb(236, 240, 246),
-                text_secondary: Color32::from_rgb(178, 186, 200),
-                text_muted: Color32::from_rgb(122, 132, 150),
-                accent: Color32::from_rgb(77, 143, 255),
-                accent_soft: Color32::from_rgba_unmultiplied(77, 143, 255, 36),
+                bg_canvas: Color32::from_rgb(18, 20, 24),
+                bg_sidebar: Color32::from_rgb(24, 27, 33),
+                bg_card: Color32::from_rgb(30, 34, 42),
+                bg_elevated: Color32::from_rgb(37, 42, 52),
+                bg_input: Color32::from_rgb(22, 25, 31),
+                bg_drawer: Color32::from_rgb(15, 17, 22),
+                border: Color32::from_rgb(47, 53, 66),
+                border_strong: Color32::from_rgb(63, 71, 88),
+                text_primary: Color32::from_rgb(238, 241, 246),
+                text_secondary: Color32::from_rgb(188, 197, 212),
+                text_muted: Color32::from_rgb(148, 160, 180), // High contrast on dark cards
+                accent: Color32::from_rgb(59, 130, 246),
+                accent_soft: Color32::from_rgba_unmultiplied(59, 130, 246, 36),
                 ok: Color32::from_rgb(52, 211, 153),
                 warn: Color32::from_rgb(251, 191, 36),
                 err: Color32::from_rgb(248, 113, 113),
@@ -47,51 +63,69 @@ impl Palette {
         } else {
             Self {
                 dark: false,
-                bg_canvas: Color32::from_rgb(244, 246, 249),
-                bg_sidebar: Color32::from_rgb(234, 237, 242),
+                bg_canvas: Color32::from_rgb(245, 246, 248),
+                bg_sidebar: Color32::from_rgb(235, 238, 242),
                 bg_card: Color32::from_rgb(255, 255, 255),
-                bg_input: Color32::from_rgb(255, 255, 255),
-                bg_drawer: Color32::from_rgb(24, 27, 34),
-                border: Color32::from_rgb(214, 220, 230),
-                text_primary: Color32::from_rgb(24, 28, 36),
-                text_secondary: Color32::from_rgb(71, 80, 96),
-                text_muted: Color32::from_rgb(112, 122, 138),
+                bg_elevated: Color32::from_rgb(240, 242, 246),
+                bg_input: Color32::from_rgb(248, 249, 251),
+                bg_drawer: Color32::from_rgb(22, 25, 32), // High-contrast dark well for ANSI logs
+                border: Color32::from_rgb(215, 220, 229),
+                border_strong: Color32::from_rgb(189, 197, 211),
+                text_primary: Color32::from_rgb(23, 27, 34),
+                text_secondary: Color32::from_rgb(67, 77, 95),
+                text_muted: Color32::from_rgb(91, 102, 122), // Crisp readable light-mode metadata
                 accent: Color32::from_rgb(37, 99, 235),
-                accent_soft: Color32::from_rgba_unmultiplied(37, 99, 235, 26),
-                ok: Color32::from_rgb(16, 148, 102),
-                warn: Color32::from_rgb(202, 122, 10),
-                err: Color32::from_rgb(215, 58, 58),
-                info: Color32::from_rgb(14, 132, 196),
+                accent_soft: Color32::from_rgba_unmultiplied(37, 99, 235, 24),
+                ok: Color32::from_rgb(14, 138, 94),
+                warn: Color32::from_rgb(180, 105, 8),
+                err: Color32::from_rgb(201, 47, 47),
+                info: Color32::from_rgb(11, 116, 184),
             }
         }
     }
+}
 
-    pub fn lifecycle_color(&self, state: &ServiceLifecycle) -> Color32 {
-        match state {
-            ServiceLifecycle::Running => self.ok,
-            ServiceLifecycle::Starting
-            | ServiceLifecycle::WaitingForDependency
-            | ServiceLifecycle::Stopping => self.warn,
-            ServiceLifecycle::NeedsApproval => Color32::from_rgb(245, 158, 11),
-            ServiceLifecycle::PortConflict => Color32::from_rgb(251, 146, 60),
-            ServiceLifecycle::ExternalRunning => self.info,
-            ServiceLifecycle::Crashed
-            | ServiceLifecycle::Failed
-            | ServiceLifecycle::BlockedByDependency => self.err,
-            ServiceLifecycle::Stopped => self.text_muted,
+/// Loads native macOS SF Pro (`SFNS.ttf`) and SF Mono (`SFNSMono.ttf`) dynamically at runtime
+/// while preserving egui's bundled fonts as fallbacks for Unicode/symbol coverage.
+/// Zero proprietary Apple font files are bundled or redistributed.
+pub fn install_macos_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+
+    let sf_sans = [
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/HelveticaNeue.ttc",
+    ];
+    for path in sf_sans {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "macos_sans".to_owned(),
+                Arc::new(FontData::from_owned(bytes)),
+            );
+            if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
+                fam.insert(0, "macos_sans".to_owned());
+            }
+            break;
         }
     }
 
-    pub fn sys_state_color(&self, state: &SystemServiceState) -> Color32 {
-        match state {
-            SystemServiceState::Running => self.ok,
-            SystemServiceState::LoadedIdle => self.info,
-            SystemServiceState::Error => self.err,
-            SystemServiceState::Stopped
-            | SystemServiceState::NotInstalled
-            | SystemServiceState::Unknown => self.text_muted,
+    let sf_mono = [
+        "/System/Library/Fonts/SFNSMono.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+    ];
+    for path in sf_mono {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "macos_mono".to_owned(),
+                Arc::new(FontData::from_owned(bytes)),
+            );
+            if let Some(fam) = fonts.families.get_mut(&FontFamily::Monospace) {
+                fam.insert(0, "macos_mono".to_owned());
+            }
+            break;
         }
     }
+
+    ctx.set_fonts(fonts);
 }
 
 pub fn apply_theme(ctx: &egui::Context, p: &Palette) {
@@ -107,69 +141,71 @@ pub fn apply_theme(ctx: &egui::Context, p: &Palette) {
     visuals.override_text_color = Some(p.text_primary);
     visuals.widgets.noninteractive.bg_fill = p.bg_card;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
-    visuals.widgets.inactive.bg_fill = if p.dark {
-        Color32::from_rgb(42, 47, 58)
-    } else {
-        Color32::from_rgb(232, 236, 242)
-    };
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(7);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text_secondary);
+    visuals.widgets.inactive.bg_fill = p.bg_elevated;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(RADIUS_SM);
     visuals.widgets.hovered.bg_fill = if p.dark {
-        Color32::from_rgb(54, 61, 76)
+        Color32::from_rgb(48, 55, 68)
     } else {
-        Color32::from_rgb(219, 226, 236)
+        Color32::from_rgb(228, 232, 240)
     };
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(7);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.border_strong);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(RADIUS_SM);
     visuals.widgets.active.bg_fill = p.accent;
-    visuals.widgets.active.corner_radius = CornerRadius::same(7);
+    visuals.widgets.active.corner_radius = CornerRadius::same(RADIUS_SM);
     visuals.selection.bg_fill = p.accent_soft;
     visuals.selection.stroke = Stroke::new(1.0, p.accent);
-    visuals.window_corner_radius = CornerRadius::same(12);
-    visuals.window_stroke = Stroke::new(1.0, p.border);
+    visuals.window_corner_radius = CornerRadius::same(RADIUS_LG);
+    visuals.window_stroke = Stroke::new(1.0, p.border_strong);
+    visuals.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: Color32::from_black_alpha(if p.dark { 110 } else { 36 }),
+    };
+    visuals.window_shadow = egui::epaint::Shadow {
+        offset: [0, 12],
+        blur: 32,
+        spread: 0,
+        color: Color32::from_black_alpha(if p.dark { 140 } else { 44 }),
+    };
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.global_style()).clone();
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.interact_size.y = 26.0;
+    style.text_styles.insert(
+        TextStyle::Body,
+        FontId::new(TEXT_BODY, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Button,
+        FontId::new(12.5, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Monospace,
+        FontId::new(TEXT_MONO, FontFamily::Monospace),
+    );
+    style.text_styles.insert(
+        TextStyle::Small,
+        FontId::new(TEXT_CAPTION, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Heading,
+        FontId::new(18.0, FontFamily::Proportional),
+    );
     ctx.set_global_style(style);
 }
 
-pub fn card_frame(p: &Palette) -> egui::Frame {
-    egui::Frame::new()
-        .fill(p.bg_card)
-        .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(14))
-}
-
-pub fn pill_badge(ui: &mut egui::Ui, label: &str, color: Color32) {
-    let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 34);
-    egui::Frame::new()
-        .fill(bg)
-        .stroke(Stroke::new(
-            1.0,
-            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 90),
-        ))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(egui::Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(label).size(11.0).strong().color(color));
-        });
-}
-
-pub fn status_dot(ui: &mut egui::Ui, color: Color32, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    ui.painter()
-        .circle_filled(rect.center(), size * 0.45, color);
-}
-
-/// Builds an ANSI-styled `LayoutJob` for log lines rendered on dark drawer backgrounds.
+/// Builds an ANSI-styled `LayoutJob` for log lines rendered on high-contrast dark log surfaces.
 pub fn spans_to_layout_job(spans: &[StyledSpan], stream: LogStream, font_size: f32) -> LayoutJob {
     let mut job = LayoutJob::default();
     let default_fg = match stream {
-        LogStream::Stderr => Color32::from_rgb(248, 165, 165),
-        LogStream::System => Color32::from_rgb(138, 180, 248),
-        LogStream::Stdout => Color32::from_rgb(220, 226, 236),
+        LogStream::Stderr => Color32::from_rgb(252, 165, 165),
+        LogStream::System => Color32::from_rgb(147, 197, 253),
+        LogStream::Stdout => Color32::from_rgb(226, 232, 240),
     };
     let font_id = FontId::monospace(font_size);
 
@@ -180,7 +216,7 @@ pub fn spans_to_layout_job(spans: &[StyledSpan], stream: LogStream, font_size: f
             .map(|c| Color32::from_rgb(c.r, c.g, c.b))
             .unwrap_or(default_fg);
         if span.dim {
-            fg = fg.linear_multiply(0.65);
+            fg = fg.linear_multiply(0.68);
         }
         let bg = span
             .bg

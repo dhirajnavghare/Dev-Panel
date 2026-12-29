@@ -1,0 +1,71 @@
+schema_version = 1
+
+[[actions]]
+id = "act-laravel-pint-check"
+name = "Laravel Pint (Check)"
+description = "Dry-run code style check via Laravel Pint"
+command = "php"
+args = ["vendor/bin/pint", "--test"]
+use_shell = false
+stack_filter = ["laravel"]
+dangerous = false
+source = "custom_detector"
+
+[actions.approval]
+approved = false
+
+[[actions]]
+id = "act-maven-verify"
+name = "Maven Verify"
+description = "Compile, test, and verify Maven project lifecycle"
+command = "mvn"
+args = ["verify"]
+use_shell = false
+stack_filter = ["java_maven"]
+dangerous = false
+source = "custom_detector"
+
+[actions.approval]
+approved = false
+
+[[actions]]
+id = "act-cargo-clippy"
+name = "Cargo Clippy (Strict)"
+description = "Run Clippy across all targets with warnings denied"
+command = "cargo"
+args = ["clippy", "--all-targets", "--", "-D", "warnings"]
+use_shell = false
+stack_filter = ["rust_cargo"]
+dangerous = false
+source = "custom_detector"
+
+[actions.approval]
+approved = false
+
+[[actions]]
+id = "act-pnpm-typecheck"
+name = "TypeScript Check (pnpm)"
+description = "Run strict TypeScript typecheck without emitting output"
+command = "pnpm"
+args = ["exec", "tsc", "--noEmit"]
+use_shell = false
+stack_filter = ["node_pnpm"]
+dangerous = false
+source = "custom_detector"
+
+[actions.approval]
+approved = false
+
+[[actions]]
+id = "act-compose-ps"
+name = "Docker Compose Status"
+description = "List container states for the current project"
+command = "docker"
+args = ["compose", "ps"]
+use_shell = false
+stack_filter = ["docker_compose"]
+dangerous = false
+source = "custom_detector"
+
+[actions.approval]
+approved = false

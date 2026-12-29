@@ -1,6 +1,10 @@
 use crate::audit::{AuditEvent, AuditLog};
 use crate::config::{AppPaths, ConfigBundle, ConfigNotice, ConfigStore};
 use crate::detect::{build_project_from_report, detect_project};
+use crate::doctor::{
+    DoctorReport, FailureDiagnosis, diagnose_failure, format_redacted_diagnostics_report,
+    run_doctor,
+};
 use crate::error::{DevPanelError, Result};
 use crate::history::{
     DiscoveredProject, HistoryScanOptions, HistoryScanReport, import_discovered_project,
@@ -184,6 +188,12 @@ pub enum EngineCommand {
     },
     RotateMcpToken,
     ReloadConfig,
+    RestoreBackup {
+        backup_path: PathBuf,
+    },
+    CompleteOnboarding,
+    ReopenOnboarding,
+    RunDoctor,
     QuitStopAll,
     QuitDetach,
 }
@@ -236,6 +246,9 @@ pub struct EngineSnapshot {
     pub config_notices: Vec<ConfigNotice>,
     pub backups: Vec<PathBuf>,
     pub total_log_lines: usize,
+    pub doctor: DoctorReport,
+    pub diagnostics_text: String,
+    pub diagnoses: BTreeMap<String, FailureDiagnosis>,
 }
 
 /// Handle owned by the UI thread to drive the independent background Tokio runtime.
@@ -1434,6 +1447,59 @@ async fn handle_command(state: &Arc<EngineState>, cmd: EngineCommand) {
             refresh_system_services(state).await;
             push_snapshot(state).await;
         }
+        EngineCommand::RestoreBackup { backup_path } => {
+            match state.store.restore_backup(&backup_path) {
+                Ok(target) => {
+                    if let Ok(b) = state.store.load_all() {
+                        *state.bundle.write().await = b;
+                    }
+                    state.audit.record(
+                        "config",
+                        "restore_backup",
+                        format!("Restored {}", target.display()),
+                        true,
+                    );
+                    send_toast(
+                        state,
+                        format!(
+                            "Restored backup to {}. Previous file backed up.",
+                            target.display()
+                        ),
+                        false,
+                    )
+                    .await;
+                    push_snapshot(state).await;
+                }
+                Err(e) => {
+                    state
+                        .audit
+                        .record("config", "restore_backup_failed", e.to_string(), false);
+                    send_toast(state, format!("Backup restore failed: {e}"), true).await;
+                }
+            }
+        }
+        EngineCommand::CompleteOnboarding => {
+            let mut b = state.bundle.write().await;
+            b.app.general.onboarding_completed = true;
+            let _ = state.store.save_app(&b.app);
+            drop(b);
+            push_snapshot(state).await;
+        }
+        EngineCommand::ReopenOnboarding => {
+            let mut b = state.bundle.write().await;
+            b.app.general.onboarding_completed = false;
+            let _ = state.store.save_app(&b.app);
+            drop(b);
+            push_snapshot(state).await;
+        }
+        EngineCommand::RunDoctor => {
+            refresh_system_services(state).await;
+            refresh_ports(state).await;
+            let docker = detect_docker_status().await;
+            *state.docker.write().await = docker;
+            push_snapshot(state).await;
+            send_toast(state, "Environment health check refreshed.".into(), false).await;
+        }
         EngineCommand::QuitStopAll | EngineCommand::QuitDetach => {}
     }
 }
@@ -1934,6 +2000,49 @@ async fn push_snapshot(state: &Arc<EngineState>) {
             st.active_url = Some(url.clone());
         }
     }
+    let system_services = state.system_services.read().await.clone();
+    let ports = state.ports.read().await.clone();
+    let docker = state.docker.read().await.clone();
+    let uds_listening = *state.uds_listening.read().await;
+
+    let mut diagnoses = BTreeMap::new();
+    for (sid, st) in &statuses {
+        if matches!(
+            st.lifecycle,
+            ServiceLifecycle::Crashed | ServiceLifecycle::Failed | ServiceLifecycle::PortConflict
+        ) {
+            let recent: Vec<String> = state
+                .logs
+                .query(&LogQuery {
+                    service_ids: Some(vec![sid.clone()]),
+                    limit: 50,
+                    ..Default::default()
+                })
+                .into_iter()
+                .map(|l| l.plain)
+                .collect();
+            let err_str = st.last_error.as_deref().unwrap_or("");
+            if let Some(diag) = diagnose_failure(err_str, &recent) {
+                diagnoses.insert(sid.clone(), diag);
+            }
+        }
+    }
+
+    let doctor = run_doctor(
+        &state.store.paths,
+        shell_env.captured_ok,
+        &shell_env.shell,
+        uds_listening,
+        &b.projects.projects,
+        &statuses,
+        &system_services,
+        &ports,
+        &docker,
+        &runtimes,
+    );
+    let diagnostics_text =
+        format_redacted_diagnostics_report(&doctor, env!("CARGO_PKG_VERSION"), &state.redactor);
+
     let snapshot = EngineSnapshot {
         paths: state.store.paths.clone(),
         config: b.app.clone(),
@@ -1941,9 +2050,9 @@ async fn push_snapshot(state: &Arc<EngineState>) {
         groups: b.profiles.groups.clone(),
         profiles: b.profiles.profiles.clone(),
         statuses,
-        system_services: state.system_services.read().await.clone(),
-        ports: state.ports.read().await.clone(),
-        docker: state.docker.read().await.clone(),
+        system_services,
+        ports,
+        docker,
         runtimes: runtimes.clone(),
         shell_env_ok: shell_env.captured_ok,
         shell_name: shell_env.shell.clone(),
@@ -1951,11 +2060,14 @@ async fn push_snapshot(state: &Arc<EngineState>) {
         lan_ip: detect_lan_ipv4(),
         modules: state.registry.summaries(),
         mcp_token: state.mcp_token.read().await.clone(),
-        uds_listening: *state.uds_listening.read().await,
+        uds_listening,
         audit_events: state.audit.recent(80),
         config_notices: b.notices.clone(),
         backups: state.store.list_backups(),
         total_log_lines: state.logs.total_merged_count(),
+        doctor,
+        diagnostics_text,
+        diagnoses,
     };
     let _ = state
         .ui_tx

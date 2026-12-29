@@ -385,9 +385,21 @@ impl Perform for AnsiState {
 
 /// Parses a single ANSI-decorated log line into styled spans and ANSI-stripped plain text.
 pub fn parse_ansi_line(input: &str) -> (Vec<StyledSpan>, String) {
+    // Fast path: bypass VT parser when line contains no escape or carriage-return bytes.
+    let bytes = input.as_bytes();
+    if !bytes.contains(&0x1b) && !bytes.contains(&b'\r') {
+        let plain = input.to_string();
+        return (
+            vec![StyledSpan {
+                text: plain.clone(),
+                ..Default::default()
+            }],
+            plain,
+        );
+    }
     let mut parser = Parser::new();
     let mut state = AnsiState::default();
-    parser.advance(&mut state, input.as_bytes());
+    parser.advance(&mut state, bytes);
     state.flush();
 
     let plain: String = state.spans.iter().map(|s| s.text.as_str()).collect();

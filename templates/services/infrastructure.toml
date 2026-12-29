@@ -1,0 +1,140 @@
+schema_version = 1
+
+[[services]]
+id = "sys-mysql"
+name = "MySQL (Homebrew)"
+kind = "homebrew"
+launchd_label = "sh.brew.mysql"
+brew_formula = "mysql"
+port = 3306
+description = "Local MySQL database managed via Homebrew LaunchAgent"
+
+[services.readiness_probe]
+type = "tcp"
+host = "127.0.0.1"
+port = 3306
+timeout_ms = 1500
+interval_ms = 500
+max_wait_ms = 10000
+
+[[services]]
+id = "sys-postgresql-16"
+name = "PostgreSQL 16 (Homebrew)"
+kind = "homebrew"
+launchd_label = "homebrew.mxcl.postgresql@16"
+brew_formula = "postgresql@16"
+port = 5432
+description = "Local PostgreSQL 16 database managed via Homebrew LaunchAgent"
+
+[services.readiness_probe]
+type = "tcp"
+host = "127.0.0.1"
+port = 5432
+timeout_ms = 1500
+interval_ms = 500
+max_wait_ms = 10000
+
+[[services]]
+id = "sys-redis"
+name = "Redis (Homebrew)"
+kind = "homebrew"
+launchd_label = "sh.brew.redis"
+brew_formula = "redis"
+port = 6379
+description = "Local Redis in-memory cache managed via Homebrew LaunchAgent"
+
+[services.readiness_probe]
+type = "tcp"
+host = "127.0.0.1"
+port = 6379
+timeout_ms = 1500
+interval_ms = 500
+max_wait_ms = 10000
+
+[[services]]
+id = "sys-mongodb"
+name = "MongoDB Community (Homebrew)"
+kind = "homebrew"
+launchd_label = "sh.brew.mongodb-community"
+brew_formula = "mongodb-community"
+port = 27017
+description = "Local MongoDB server managed via Homebrew LaunchAgent"
+
+[services.readiness_probe]
+type = "tcp"
+host = "127.0.0.1"
+port = 27017
+timeout_ms = 1500
+interval_ms = 500
+max_wait_ms = 10000
+
+[[services]]
+id = "sys-rabbitmq"
+name = "RabbitMQ (Homebrew)"
+kind = "homebrew"
+launchd_label = "sh.brew.rabbitmq"
+brew_formula = "rabbitmq"
+port = 5672
+url = "http://127.0.0.1:15672"
+description = "Local RabbitMQ broker with loopback management UI"
+
+[services.readiness_probe]
+type = "tcp"
+host = "127.0.0.1"
+port = 5672
+timeout_ms = 1500
+interval_ms = 500
+max_wait_ms = 10000
+
+[[services]]
+id = "sys-mailpit"
+name = "Mailpit (Homebrew)"
+kind = "homebrew"
+launchd_label = "sh.brew.mailpit"
+brew_formula = "mailpit"
+port = 8025
+url = "http://127.0.0.1:8025"
+description = "Local SMTP capture server and web UI"
+
+[services.readiness_probe]
+type = "http"
+url = "http://127.0.0.1:8025/"
+expected_status_min = 200
+expected_status_max = 399
+timeout_ms = 1500
+interval_ms = 500
+max_wait_ms = 10000
+
+[[services]]
+id = "sys-elasticsearch"
+name = "Elasticsearch (External Probe)"
+kind = "external_probe"
+port = 9200
+url = "http://127.0.0.1:9200"
+description = "Read-only probe for local Elasticsearch cluster"
+
+[services.readiness_probe]
+type = "http"
+url = "http://127.0.0.1:9200/"
+expected_status_min = 200
+expected_status_max = 401
+timeout_ms = 1500
+interval_ms = 500
+max_wait_ms = 10000
+
+[[services]]
+id = "sys-minio"
+name = "MinIO Object Storage (External Probe)"
+kind = "external_probe"
+port = 9000
+url = "http://127.0.0.1:9001"
+description = "Read-only probe for local S3-compatible MinIO server"
+
+[services.readiness_probe]
+type = "http"
+url = "http://127.0.0.1:9000/minio/health/live"
+expected_status_min = 200
+expected_status_max = 299
+timeout_ms = 1500
+interval_ms = 500
+max_wait_ms = 10000

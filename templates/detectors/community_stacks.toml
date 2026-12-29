@@ -1,0 +1,79 @@
+schema_version = 1
+
+[[detectors]]
+id = "det-astro"
+name = "Astro"
+marker_files = ["package.json"]
+service_name = "Astro Dev Server"
+command = "npm"
+args = ["run", "dev"]
+use_shell = false
+default_port = 4321
+stack_label = "Astro"
+
+[detectors.content_match]
+file = "package.json"
+contains = "\"astro\""
+
+[[detectors]]
+id = "det-sveltekit"
+name = "SvelteKit"
+marker_files = ["package.json"]
+service_name = "SvelteKit Dev Server"
+command = "npm"
+args = ["run", "dev"]
+use_shell = false
+default_port = 5173
+stack_label = "SvelteKit"
+
+[detectors.content_match]
+file = "package.json"
+contains = "@sveltejs/kit"
+
+[[detectors]]
+id = "det-django"
+name = "Django"
+marker_files = ["manage.py"]
+service_name = "Django Dev Server"
+command = "python3"
+args = ["manage.py", "runserver", "127.0.0.1:8000"]
+use_shell = false
+default_port = 8000
+stack_label = "Django"
+
+[[detectors]]
+id = "det-fastapi"
+name = "FastAPI"
+marker_files = ["pyproject.toml"]
+service_name = "FastAPI (uvicorn)"
+command = "uvicorn"
+args = ["main:app", "--reload", "--host", "127.0.0.1", "--port", "8000"]
+use_shell = false
+default_port = 8000
+stack_label = "FastAPI"
+
+[detectors.content_match]
+file = "pyproject.toml"
+contains = "fastapi"
+
+[[detectors]]
+id = "det-go-run"
+name = "Go Service"
+marker_files = ["go.mod"]
+service_name = "Go Run"
+command = "go"
+args = ["run", "."]
+use_shell = false
+default_port = 8080
+stack_label = "Go"
+
+[[detectors]]
+id = "det-rails"
+name = "Ruby on Rails"
+marker_files = ["Gemfile", "bin/rails"]
+service_name = "Rails Server"
+command = "bin/rails"
+args = ["server", "-b", "127.0.0.1", "-p", "3000"]
+use_shell = false
+default_port = 3000
+stack_label = "Rails"

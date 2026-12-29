@@ -1,0 +1,36 @@
+# Example DevPanel configuration (~/.config/devpanel/config.toml)
+schema_version = 1
+
+[general]
+theme = "dark"
+log_buffer_lines = 5000
+stop_grace_period_ms = 5000
+close_to_tray = true
+default_quit_action = "ask"
+capture_login_shell_env = true
+onboarding_completed = false
+
+[history]
+opted_in = false
+include_zsh = false
+include_bash = false
+include_terminal_sessions = false
+scan_roots = []
+
+[lan]
+enabled = false
+auto_restore_on_stop = true
+
+[mcp]
+uds_enabled = true
+http_enabled = false
+http_port = 39742
+max_log_lines = 500
+
+[crash_recovery]
+policy = "on_failure"
+max_retries = 3
+initial_delay_ms = 1000
+multiplier = 2.0
+max_delay_ms = 30000
+healthy_reset_secs = 60

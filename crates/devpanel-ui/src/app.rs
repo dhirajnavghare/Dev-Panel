@@ -1,9 +1,12 @@
-use crate::modals;
-use crate::theme::{
-    Palette, apply_theme, format_bytes, pill_badge, spans_to_layout_job, status_dot,
+use crate::design_system::{
+    Icon, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_CAPTION, TEXT_META, TEXT_SECTION,
+    TEXT_TITLE, draw_icon, icon_button, kbd_chip, nav_item, secondary_button,
 };
+use crate::modals;
+use crate::onboarding;
+use crate::theme::{Palette, apply_theme, install_macos_fonts, spans_to_layout_job};
 use crate::tray::{TrayAction, TrayController};
-use crate::views;
+use crate::{views_overview, views_services, views_settings};
 use devpanel_core::history::{DiscoveredProject, HistoryScanReport};
 use devpanel_core::lan::{LanActivationPlan, QrMatrix};
 use devpanel_core::models::{
@@ -14,22 +17,58 @@ use devpanel_core::models::{
 use devpanel_core::process::LogQuery;
 use devpanel_core::runtime::{EngineCommand, EngineEvent, EngineHandle, EngineSnapshot};
 use devpanel_core::system::{PortAvailability, PortListener};
-use egui::{Color32, RichText, Stroke};
+use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Instant;
 use tokio::sync::mpsc::Receiver;
 
+/// Streamlined 6-item primary navigation matching macOS HIG simplicity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavView {
+    Overview,
     Projects,
-    SystemServices,
+    Services,
     Ports,
-    History,
-    Logs,
-    Runtimes,
-    McpSecurity,
+    Activity,
     Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectsTab {
+    Workspace,
+    Discover,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServicesTab {
+    ProjectServices,
+    SystemAndDocker,
+    LiveLogs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityTab {
+    Events,
+    HealthDoctor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSection {
+    General,
+    Appearance,
+    Environment,
+    Runtimes,
+    Notifications,
+    SecurityPrivacy,
+    McpIntegration,
+    Advanced,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawerTab {
+    ServiceLogs,
+    ActionOutput,
 }
 
 #[derive(Debug, Clone)]
@@ -129,11 +168,20 @@ pub struct DevPanelApp {
     tray: Option<TrayController>,
     pub snap: Option<EngineSnapshot>,
 
+    // Primary & secondary navigation
     pub active_view: NavView,
-    pub selected_project_id: Option<String>,
-    pub sidebar_search: String,
+    pub projects_tab: ProjectsTab,
+    pub services_tab: ServicesTab,
+    pub activity_tab: ActivityTab,
+    pub settings_section: SettingsSection,
 
-    // Logs & Drawer
+    pub selected_project_id: Option<String>,
+    pub project_search: String,
+    pub project_group_filter: Option<String>,
+    pub service_search: String,
+    pub service_status_filter: ServiceFilterMode,
+
+    // Logs & Output Drawer
     pub drawer_open: bool,
     pub drawer_tab: DrawerTab,
     pub drawer_service_id: Option<String>,
@@ -156,6 +204,7 @@ pub struct DevPanelApp {
 
     // Ports
     pub port_search: String,
+    pub port_only_conflicts: bool,
     pub port_check_input: String,
     pub port_check_result: Option<PortAvailability>,
 
@@ -172,9 +221,21 @@ pub struct DevPanelApp {
     pub reveal_mcp_token: bool,
     pub http_port_draft: String,
 
+    // Notifications (local UI preferences)
+    pub notify_on_crash: bool,
+    pub notify_on_approval: bool,
+    pub notify_on_port_conflict: bool,
+
+    // Micro-interactions & Loading
+    pub busy_label: Option<(String, Instant)>,
+    pub copied_key: Option<(String, Instant)>,
+
     // Modals & Overlays
     pub cmd_palette_open: bool,
     pub cmd_palette_query: String,
+    pub cmd_palette_idx: usize,
+    pub onboarding_step: usize,
+    pub onboarding_force_open: bool,
     pub quit_modal_open: bool,
     pub allow_real_close: bool,
     pub window_visible: bool,
@@ -191,15 +252,17 @@ pub struct DevPanelApp {
     pub new_profile_desc: String,
     pub new_profile_services: BTreeSet<String>,
 
-    // Notifications
+    // Notifications & Theme
     pub toasts: Vec<ToastItem>,
-    pub applied_theme: Option<ThemeMode>,
+    pub applied_dark: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DrawerTab {
-    ServiceLogs,
-    ActionOutput,
+pub enum ServiceFilterMode {
+    All,
+    Running,
+    NeedsAttention,
+    Stopped,
 }
 
 impl DevPanelApp {
@@ -208,8 +271,9 @@ impl DevPanelApp {
         engine: EngineHandle,
         events: Receiver<EngineEvent>,
     ) -> Self {
+        install_macos_fonts(&cc.egui_ctx);
         let tray = TrayController::init(cc.egui_ctx.clone());
-        let p = Palette::for_mode(ThemeMode::Dark);
+        let p = Palette::from_dark(true);
         apply_theme(&cc.egui_ctx, &p);
 
         Self {
@@ -217,9 +281,16 @@ impl DevPanelApp {
             events,
             tray,
             snap: None,
-            active_view: NavView::Projects,
+            active_view: NavView::Overview,
+            projects_tab: ProjectsTab::Workspace,
+            services_tab: ServicesTab::ProjectServices,
+            activity_tab: ActivityTab::Events,
+            settings_section: SettingsSection::General,
             selected_project_id: None,
-            sidebar_search: String::new(),
+            project_search: String::new(),
+            project_group_filter: None,
+            service_search: String::new(),
+            service_status_filter: ServiceFilterMode::All,
             drawer_open: false,
             drawer_tab: DrawerTab::ServiceLogs,
             drawer_service_id: None,
@@ -238,6 +309,7 @@ impl DevPanelApp {
             env_views: BTreeMap::new(),
             revealed_env_keys: BTreeSet::new(),
             port_search: String::new(),
+            port_only_conflicts: false,
             port_check_input: "3000".into(),
             port_check_result: None,
             history_zsh: true,
@@ -249,8 +321,16 @@ impl DevPanelApp {
             selected_history_cmds: BTreeMap::new(),
             reveal_mcp_token: false,
             http_port_draft: "39742".into(),
+            notify_on_crash: true,
+            notify_on_approval: true,
+            notify_on_port_conflict: true,
+            busy_label: None,
+            copied_key: None,
             cmd_palette_open: false,
             cmd_palette_query: String::new(),
+            cmd_palette_idx: 0,
+            onboarding_step: 0,
+            onboarding_force_open: false,
             quit_modal_open: false,
             allow_real_close: false,
             window_visible: true,
@@ -267,7 +347,7 @@ impl DevPanelApp {
             new_profile_desc: String::new(),
             new_profile_services: BTreeSet::new(),
             toasts: Vec::new(),
-            applied_theme: Some(ThemeMode::Dark),
+            applied_dark: Some(true),
         }
     }
 
@@ -277,19 +357,42 @@ impl DevPanelApp {
             is_error,
             created: Instant::now(),
         });
-        if self.toasts.len() > 5 {
+        if self.toasts.len() > 4 {
             self.toasts.remove(0);
         }
     }
 
+    pub fn copy_with_feedback(
+        &mut self,
+        ctx: &egui::Context,
+        key: &str,
+        text: String,
+        toast: &str,
+    ) {
+        ctx.copy_text(text);
+        self.copied_key = Some((key.to_string(), Instant::now()));
+        self.push_toast(toast, false);
+    }
+
+    pub fn is_recently_copied(&self, key: &str) -> bool {
+        self.copied_key
+            .as_ref()
+            .is_some_and(|(k, ts)| k == key && ts.elapsed().as_secs_f32() < 2.0)
+    }
+
+    pub fn set_busy(&mut self, label: &str) {
+        self.busy_label = Some((label.to_string(), Instant::now()));
+    }
+
     fn drain_events(&mut self, ctx: &egui::Context) {
+        let system_dark = ctx.input(|i| !matches!(i.raw.system_theme, Some(egui::Theme::Light)));
         while let Ok(ev) = self.events.try_recv() {
             match ev {
                 EngineEvent::Snapshot(snap) => {
-                    let desired_theme = snap.config.general.theme;
-                    if self.applied_theme != Some(desired_theme) {
-                        apply_theme(ctx, &Palette::for_mode(desired_theme));
-                        self.applied_theme = Some(desired_theme);
+                    let palette = Palette::resolve(snap.config.general.theme, system_dark);
+                    if self.applied_dark != Some(palette.dark) {
+                        apply_theme(ctx, &palette);
+                        self.applied_dark = Some(palette.dark);
                     }
                     self.http_port_draft = snap.config.mcp.http_port.to_string();
                     if self.selected_project_id.is_none()
@@ -304,6 +407,7 @@ impl DevPanelApp {
                         tray.sync_menu(&snap.projects, &snap.statuses);
                     }
                     self.snap = Some(*snap);
+                    self.busy_label = None;
                 }
                 EngineEvent::LogBatch { tag, entries } => {
                     if tag == "drawer" {
@@ -342,7 +446,7 @@ impl DevPanelApp {
                     }
                     self.push_toast(
                         format!(
-                            "History scan complete: {} candidate(s), {} blocked, {} redacted.",
+                            "Found {} project candidate(s) ({} blocked, {} redacted).",
                             rep.projects.len(),
                             rep.blocked_commands_count,
                             rep.redacted_commands_count
@@ -350,10 +454,12 @@ impl DevPanelApp {
                         false,
                     );
                     self.history_report = Some(rep);
+                    self.busy_label = None;
                 }
                 EngineEvent::FolderScanResult(items) => {
                     self.push_toast(format!("Found {} project folder(s).", items.len()), false);
                     self.folder_scan_results = items;
+                    self.busy_label = None;
                 }
                 EngineEvent::LanPlanReady(plan) => {
                     let qr = QrMatrix::generate(&plan.lan_url).ok();
@@ -363,7 +469,9 @@ impl DevPanelApp {
                     }
                 }
                 EngineEvent::Toast { message, is_error } => {
-                    self.push_toast(message, is_error);
+                    if !is_error || self.notify_on_crash {
+                        self.push_toast(message, is_error);
+                    }
                 }
                 EngineEvent::ShutdownComplete => {
                     self.allow_real_close = true;
@@ -371,7 +479,17 @@ impl DevPanelApp {
                 }
             }
         }
-        self.toasts.retain(|t| t.created.elapsed().as_secs() < 6);
+        self.toasts.retain(|t| t.created.elapsed().as_secs() < 5);
+        if let Some((_, ts)) = &self.busy_label
+            && ts.elapsed().as_secs() > 15
+        {
+            self.busy_label = None;
+        }
+        if let Some((_, ts)) = &self.copied_key
+            && ts.elapsed().as_secs() > 3
+        {
+            self.copied_key = None;
+        }
     }
 
     fn handle_tray_actions(&mut self, ctx: &egui::Context) {
@@ -420,17 +538,52 @@ impl DevPanelApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let mut open_picker = false;
         ctx.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
+            let shift = i.modifiers.shift;
             if cmd && i.key_pressed(egui::Key::K) {
                 self.cmd_palette_open = !self.cmd_palette_open;
                 self.cmd_palette_query.clear();
+                self.cmd_palette_idx = 0;
+            }
+            if cmd && i.key_pressed(egui::Key::Num1) {
+                self.active_view = NavView::Overview;
+            }
+            if cmd && i.key_pressed(egui::Key::Num2) {
+                self.active_view = NavView::Projects;
+            }
+            if cmd && i.key_pressed(egui::Key::Num3) {
+                self.active_view = NavView::Services;
+            }
+            if cmd && i.key_pressed(egui::Key::Num4) {
+                self.active_view = NavView::Ports;
+                let _ = self.engine.send(EngineCommand::RefreshPorts);
+            }
+            if cmd && i.key_pressed(egui::Key::Num5) {
+                self.active_view = NavView::Activity;
+            }
+            if cmd && (i.key_pressed(egui::Key::Num6) || i.key_pressed(egui::Key::Comma)) {
+                self.active_view = NavView::Settings;
+            }
+            if cmd && i.key_pressed(egui::Key::O) {
+                open_picker = true;
+            }
+            if cmd && i.key_pressed(egui::Key::D) {
+                self.drawer_open = !self.drawer_open;
+            }
+            if cmd && i.key_pressed(egui::Key::L) {
+                self.active_view = NavView::Services;
+                self.services_tab = ServicesTab::LiveLogs;
+            }
+            if cmd && shift && i.key_pressed(egui::Key::H) {
+                self.active_view = NavView::Activity;
+                self.activity_tab = ActivityTab::HealthDoctor;
+                let _ = self.engine.send(EngineCommand::RunDoctor);
             }
             if cmd && i.key_pressed(egui::Key::R) {
+                self.set_busy("Refreshing…");
                 let _ = self.engine.send(EngineCommand::RefreshAll);
-            }
-            if cmd && i.key_pressed(egui::Key::Comma) {
-                self.active_view = NavView::Settings;
             }
             if cmd && i.key_pressed(egui::Key::Q) {
                 self.quit_modal_open = true;
@@ -439,6 +592,9 @@ impl DevPanelApp {
                 self.cmd_palette_open = false;
             }
         });
+        if open_picker {
+            self.open_folder_picker_add_project();
+        }
     }
 
     fn poll_logs_if_needed(&mut self) {
@@ -448,6 +604,7 @@ impl DevPanelApp {
         self.last_log_poll = Instant::now();
         if self.drawer_open
             && self.drawer_tab == DrawerTab::ServiceLogs
+            && self.log_auto_scroll
             && let Some(ref sid) = self.drawer_service_id
         {
             let _ = self.engine.send(EngineCommand::QueryLogs {
@@ -462,28 +619,31 @@ impl DevPanelApp {
                 },
             });
         }
-        if self.active_view == NavView::Logs {
-            let service_ids = if self.log_selected_services.is_empty() {
-                None
-            } else {
-                Some(self.log_selected_services.iter().cloned().collect())
-            };
-            let _ = self.engine.send(EngineCommand::QueryLogs {
-                tag: "merged".into(),
-                query: LogQuery {
-                    service_ids,
-                    stream: self.log_stream_filter,
-                    search: if self.log_search.trim().is_empty() {
-                        None
-                    } else {
-                        Some(self.log_search.clone())
-                    },
-                    use_regex: self.log_regex,
-                    limit: 500,
-                    offset: 0,
-                },
-            });
+        if self.active_view == NavView::Services
+            && self.services_tab == ServicesTab::LiveLogs
+            && self.log_auto_scroll
+        {
+            self.fetch_merged_logs_now();
         }
+    }
+
+    pub fn fetch_merged_logs_now(&self) {
+        let service_ids = if self.log_selected_services.is_empty() {
+            None
+        } else {
+            Some(self.log_selected_services.iter().cloned().collect())
+        };
+        let _ = self.engine.send(EngineCommand::QueryLogs {
+            tag: "merged".into(),
+            query: LogQuery {
+                service_ids,
+                stream: self.log_stream_filter,
+                search: (!self.log_search.trim().is_empty()).then(|| self.log_search.clone()),
+                use_regex: self.log_regex,
+                limit: 500,
+                offset: 0,
+            },
+        });
     }
 
     pub fn open_folder_picker_add_project(&mut self) {
@@ -491,16 +651,22 @@ impl DevPanelApp {
             .set_title("Select Project Folder")
             .pick_folder()
         {
+            self.set_busy("Detecting project…");
             let _ = self.engine.send(EngineCommand::AddProjectFolder { path });
+            self.active_view = NavView::Projects;
+            self.projects_tab = ProjectsTab::Workspace;
         }
     }
 
     pub fn open_folder_picker_scan(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Select Workspace Folder to Scan for Projects")
+            .set_title("Select Workspace Folder to Scan")
             .pick_folder()
         {
+            self.set_busy("Scanning folder…");
             let _ = self.engine.send(EngineCommand::ScanFolder { root: path });
+            self.active_view = NavView::Projects;
+            self.projects_tab = ProjectsTab::Discover;
         }
     }
 
@@ -509,26 +675,70 @@ impl DevPanelApp {
         self.snap.as_ref()?.projects.iter().find(|p| p.id == id)
     }
 
-    pub fn running_service_count(&self) -> (usize, usize) {
+    pub fn counts(&self) -> AppCounts {
         let Some(ref snap) = self.snap else {
-            return (0, 0);
+            return AppCounts::default();
         };
         let mut running = 0usize;
-        let mut total = 0usize;
+        let mut total_services = 0usize;
+        let mut issues = 0usize;
+        let mut unapproved = 0usize;
+        let mut active_projects = 0usize;
+
         for p in &snap.projects {
+            let mut proj_active = false;
             for s in &p.services {
-                total += 1;
-                if snap
-                    .statuses
-                    .get(&s.id)
-                    .is_some_and(|st| st.lifecycle.is_active())
-                {
-                    running += 1;
+                total_services += 1;
+                if !s.approval.approved {
+                    unapproved += 1;
+                }
+                if let Some(st) = snap.statuses.get(&s.id) {
+                    if st.lifecycle.is_active() {
+                        running += 1;
+                        proj_active = true;
+                    }
+                    if matches!(
+                        st.lifecycle,
+                        ServiceLifecycle::Crashed
+                            | ServiceLifecycle::Failed
+                            | ServiceLifecycle::PortConflict
+                            | ServiceLifecycle::BlockedByDependency
+                    ) {
+                        issues += 1;
+                    }
                 }
             }
+            if proj_active {
+                active_projects += 1;
+            }
         }
-        (running, total)
+        let port_conflicts = snap
+            .ports
+            .iter()
+            .filter(|p| p.conflicts_with_service_id.is_some())
+            .count();
+
+        AppCounts {
+            running,
+            total_services,
+            active_projects,
+            total_projects: snap.projects.len(),
+            issues,
+            unapproved,
+            port_conflicts,
+        }
     }
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct AppCounts {
+    pub running: usize,
+    pub total_services: usize,
+    pub active_projects: usize,
+    pub total_projects: usize,
+    pub issues: usize,
+    pub unapproved: usize,
+    pub port_conflicts: usize,
 }
 
 impl eframe::App for DevPanelApp {
@@ -539,42 +749,46 @@ impl eframe::App for DevPanelApp {
         self.handle_shortcuts(&ctx);
         self.poll_logs_if_needed();
 
-        // Intercept macOS red-close button so services keep running in the menu bar tray.
+        // Sync live macOS appearance when ThemeMode::System is active.
+        let system_dark = ctx.input(|i| !matches!(i.raw.system_theme, Some(egui::Theme::Light)));
+        let mode = self
+            .snap
+            .as_ref()
+            .map(|s| s.config.general.theme)
+            .unwrap_or(ThemeMode::Dark);
+        let p = Palette::resolve(mode, system_dark);
+        if self.applied_dark != Some(p.dark) {
+            apply_theme(&ctx, &p);
+            self.applied_dark = Some(p.dark);
+        }
+
+        // Intercept red close button so services keep running cleanly in menu bar.
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_real_close {
             let close_to_tray = self
                 .snap
                 .as_ref()
                 .map(|s| s.config.general.close_to_tray)
                 .unwrap_or(true);
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if close_to_tray {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 self.window_visible = false;
             } else {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.quit_modal_open = true;
             }
         }
 
-        // Smooth periodic repaint for live metrics, logs, and status updates.
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
 
-        let theme_mode = self
-            .snap
-            .as_ref()
-            .map(|s| s.config.general.theme)
-            .unwrap_or(ThemeMode::Dark);
-        let p = Palette::for_mode(theme_mode);
-
-        // --- Sidebar ---
+        // --- Sidebar (236pt macOS HIG source list) ---
         egui::Panel::left("devpanel_sidebar")
             .resizable(false)
-            .exact_size(244.0)
+            .exact_size(236.0)
             .frame(
                 egui::Frame::new()
                     .fill(p.bg_sidebar)
                     .stroke(Stroke::new(1.0, p.border))
-                    .inner_margin(egui::Margin::same(12)),
+                    .inner_margin(Margin::symmetric(12, 14)),
             )
             .show_inside(ui, |ui| self.render_sidebar(ui, &p));
 
@@ -582,25 +796,25 @@ impl eframe::App for DevPanelApp {
         if self.drawer_open {
             egui::Panel::bottom("devpanel_drawer")
                 .resizable(true)
-                .default_size(210.0)
-                .min_size(130.0)
+                .default_size(220.0)
+                .min_size(140.0)
                 .frame(
                     egui::Frame::new()
                         .fill(p.bg_drawer)
                         .stroke(Stroke::new(1.0, p.border))
-                        .inner_margin(egui::Margin::same(10)),
+                        .inner_margin(Margin::same(10)),
                 )
                 .show_inside(ui, |ui| self.render_drawer(ui, &p));
         }
 
         // --- Top Toolbar ---
         egui::Panel::top("devpanel_topbar")
-            .exact_size(50.0)
+            .exact_size(54.0)
             .frame(
                 egui::Frame::new()
                     .fill(p.bg_canvas)
                     .stroke(Stroke::new(1.0, p.border))
-                    .inner_margin(egui::Margin::symmetric(16, 8)),
+                    .inner_margin(Margin::symmetric(20, 10)),
             )
             .show_inside(ui, |ui| self.render_topbar(ui, &p));
 
@@ -609,136 +823,226 @@ impl eframe::App for DevPanelApp {
             .frame(
                 egui::Frame::new()
                     .fill(p.bg_canvas)
-                    .inner_margin(egui::Margin::same(16)),
+                    .inner_margin(Margin::symmetric(24, 20)),
             )
             .show_inside(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| match self.active_view {
-                    NavView::Projects => views::render_projects_view(self, ui, &p),
-                    NavView::SystemServices => views::render_system_services_view(self, ui, &p),
-                    NavView::Ports => views::render_ports_view(self, ui, &p),
-                    NavView::History => views::render_history_view(self, ui, &p),
-                    NavView::Logs => views::render_merged_logs_view(self, ui, &p),
-                    NavView::Runtimes => views::render_runtimes_view(self, ui, &p),
-                    NavView::McpSecurity => views::render_mcp_security_view(self, ui, &p),
-                    NavView::Settings => views::render_settings_view(self, ui, &p),
-                });
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.active_view {
+                        NavView::Overview => views_overview::render_overview(self, ui, &p),
+                        NavView::Projects => views_overview::render_projects(self, ui, &p),
+                        NavView::Services => views_services::render_services(self, ui, &p),
+                        NavView::Ports => views_services::render_ports(self, ui, &p),
+                        NavView::Activity => views_settings::render_activity(self, ui, &p),
+                        NavView::Settings => views_settings::render_settings(self, ui, &p),
+                    });
             });
 
-        // --- Overlays & Modals ---
         modals::render_all_modals(self, &ctx, &p);
+        onboarding::render_onboarding_wizard(self, &ctx, &p);
         self.render_toasts(&ctx, &p);
     }
 }
 
 impl DevPanelApp {
     fn render_sidebar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let counts = self.counts();
+
+        // Brand mark
         ui.horizontal(|ui| {
-            status_dot(ui, p.ok, 10.0);
+            let (ir, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(ir, CornerRadius::same(7), p.accent);
+            crate::design_system::paint_icon(
+                ui.painter(),
+                egui::Rect::from_center_size(ir.center(), egui::vec2(15.0, 15.0)),
+                Icon::Layers,
+                Color32::WHITE,
+            );
             ui.label(
                 RichText::new("DevPanel")
-                    .size(17.0)
+                    .size(TEXT_SECTION + 1.5)
                     .strong()
                     .color(p.text_primary),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .small_button("⌘K")
-                    .on_hover_text("Command Palette (Cmd+K)")
-                    .clicked()
-                {
-                    self.cmd_palette_open = true;
-                    self.cmd_palette_query.clear();
-                }
-            });
         });
-        ui.add_space(8.0);
 
-        if ui
-            .add_sized(
-                [ui.available_width(), 30.0],
-                egui::Button::new(
-                    RichText::new("+ Add Project Folder")
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(p.accent),
-            )
+        ui.add_space(SPACE_MD);
+
+        // Quick Command Palette trigger (Raycast style)
+        let pal_resp =
+            ui.allocate_response(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+        let pal_rect = pal_resp.rect;
+        ui.painter().rect_filled(
+            pal_rect,
+            CornerRadius::same(7),
+            if pal_resp.hovered() {
+                p.bg_elevated
+            } else {
+                p.bg_input
+            },
+        );
+        ui.painter().rect_stroke(
+            pal_rect,
+            CornerRadius::same(7),
+            Stroke::new(1.0, p.border),
+            egui::StrokeKind::Inside,
+        );
+        crate::design_system::paint_icon(
+            ui.painter(),
+            egui::Rect::from_center_size(
+                egui::pos2(pal_rect.left() + 14.0, pal_rect.center().y),
+                egui::vec2(13.0, 13.0),
+            ),
+            Icon::Search,
+            p.text_muted,
+        );
+        ui.painter().text(
+            egui::pos2(pal_rect.left() + 28.0, pal_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "Quick Search…",
+            egui::FontId::proportional(TEXT_META),
+            p.text_muted,
+        );
+        ui.painter().text(
+            egui::pos2(pal_rect.right() - 10.0, pal_rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            "⌘K",
+            egui::FontId::monospace(TEXT_CAPTION),
+            p.text_muted,
+        );
+        if pal_resp
+            .on_hover_text("Open Command Palette (Cmd+K)")
             .clicked()
         {
-            self.open_folder_picker_add_project();
+            self.cmd_palette_open = true;
+            self.cmd_palette_query.clear();
+            self.cmd_palette_idx = 0;
         }
-        ui.add_space(8.0);
 
-        ui.add(
-            egui::TextEdit::singleline(&mut self.sidebar_search)
-                .hint_text("Search projects & views…")
-                .desired_width(f32::INFINITY),
-        );
-        ui.add_space(10.0);
-
+        ui.add_space(SPACE_MD);
         ui.label(
-            RichText::new("WORKSPACE")
-                .size(10.5)
+            RichText::new("NAVIGATION")
+                .size(TEXT_CAPTION)
                 .strong()
                 .color(p.text_muted),
         );
-        let nav_items = [
-            (NavView::Projects, "Projects"),
-            (NavView::SystemServices, "System Services"),
-            (NavView::Ports, "Ports & Conflicts"),
-            (NavView::History, "History Discovery"),
-            (NavView::Logs, "Merged Logs"),
-            (NavView::Runtimes, "Runtimes & Env"),
-            (NavView::McpSecurity, "MCP & Security"),
-            (NavView::Settings, "Settings"),
-        ];
-        for (view, label) in nav_items {
-            let selected = self.active_view == view;
-            let resp = ui.selectable_label(
-                selected,
-                RichText::new(label).color(if selected {
-                    p.text_primary
-                } else {
-                    p.text_secondary
-                }),
-            );
-            if resp.clicked() {
-                self.active_view = view;
-                if view == NavView::Ports {
-                    let _ = self.engine.send(EngineCommand::RefreshPorts);
-                } else if view == NavView::SystemServices {
-                    let _ = self.engine.send(EngineCommand::RefreshSystemServices);
-                    let _ = self.engine.send(EngineCommand::RefreshDocker);
-                }
+        ui.add_space(SPACE_XS);
+
+        let running_badge = (counts.running > 0).then(|| counts.running.to_string());
+        let project_badge = (counts.total_projects > 0).then(|| counts.total_projects.to_string());
+        let port_badge = (counts.port_conflicts > 0).then(|| format!("{}!", counts.port_conflicts));
+        let issue_badge = (counts.issues > 0).then(|| format!("{}!", counts.issues));
+
+        if nav_item(
+            ui,
+            p,
+            Icon::Overview,
+            "Overview",
+            self.active_view == NavView::Overview,
+            None,
+            None,
+        )
+        .on_hover_text("Dashboard & quick actions (Cmd+1)")
+        .clicked()
+        {
+            self.active_view = NavView::Overview;
+        }
+        if nav_item(
+            ui,
+            p,
+            Icon::Projects,
+            "Projects",
+            self.active_view == NavView::Projects,
+            project_badge.as_deref(),
+            Some(p.text_muted),
+        )
+        .on_hover_text("Manage & discover local projects (Cmd+2)")
+        .clicked()
+        {
+            self.active_view = NavView::Projects;
+        }
+        if nav_item(
+            ui,
+            p,
+            Icon::Services,
+            "Services",
+            self.active_view == NavView::Services,
+            running_badge.as_deref(),
+            Some(p.ok),
+        )
+        .on_hover_text("All project services, system DBs, Docker & logs (Cmd+3)")
+        .clicked()
+        {
+            self.active_view = NavView::Services;
+            if self.services_tab == ServicesTab::LiveLogs {
+                self.fetch_merged_logs_now();
             }
         }
+        if nav_item(
+            ui,
+            p,
+            Icon::Ports,
+            "Ports",
+            self.active_view == NavView::Ports,
+            port_badge.as_deref(),
+            Some(p.err),
+        )
+        .on_hover_text("Inspect listening ports & resolve conflicts (Cmd+4)")
+        .clicked()
+        {
+            self.active_view = NavView::Ports;
+            let _ = self.engine.send(EngineCommand::RefreshPorts);
+        }
+        if nav_item(
+            ui,
+            p,
+            Icon::Activity,
+            "Activity",
+            self.active_view == NavView::Activity,
+            issue_badge.as_deref(),
+            Some(p.err),
+        )
+        .on_hover_text("Event history & Environment Health Doctor (Cmd+5)")
+        .clicked()
+        {
+            self.active_view = NavView::Activity;
+        }
+        if nav_item(
+            ui,
+            p,
+            Icon::Settings,
+            "Settings",
+            self.active_view == NavView::Settings,
+            None,
+            None,
+        )
+        .on_hover_text("Preferences, runtimes, security & MCP (Cmd+6 / Cmd+,)")
+        .clicked()
+        {
+            self.active_view = NavView::Settings;
+        }
 
-        ui.add_space(12.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        if let Some(snap) = self.snap.clone() {
-            // Start Profiles quick launch
+        // Start Profiles quick launch
+        if let Some(snap) = self.snap.clone()
+            && !snap.profiles.is_empty()
+        {
+            ui.add_space(SPACE_LG);
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("PROFILES")
-                        .size(10.5)
+                        .size(TEXT_CAPTION)
                         .strong()
                         .color(p.text_muted),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("+")
-                        .on_hover_text("Create Start Profile")
-                        .clicked()
-                    {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icon_button(ui, p, Icon::Plus, "Create Start Profile", None).clicked() {
                         self.profile_modal_open = true;
                     }
                 });
             });
-            for prof in &snap.profiles {
-                if ui
-                    .small_button(format!("▶ {}", prof.name))
+            for prof in snap.profiles.iter().take(4) {
+                if nav_item(ui, p, Icon::Play, &prof.name, false, None, None)
                     .on_hover_text(
                         prof.description
                             .as_deref()
@@ -751,128 +1055,38 @@ impl DevPanelApp {
                     });
                 }
             }
-
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("PROJECTS")
-                        .size(10.5)
-                        .strong()
-                        .color(p.text_muted),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("+Grp")
-                        .on_hover_text("New Project Group")
-                        .clicked()
-                    {
-                        self.group_modal_open = true;
-                    }
-                });
-            });
-
-            let needle = self.sidebar_search.to_lowercase();
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                let mut shown_any = false;
-                for group in &snap.groups {
-                    let members: Vec<&Project> = snap
-                        .projects
-                        .iter()
-                        .filter(|pr| pr.group_id.as_deref() == Some(group.id.as_str()))
-                        .filter(|pr| needle.is_empty() || pr.name.to_lowercase().contains(&needle))
-                        .collect();
-                    if members.is_empty() {
-                        continue;
-                    }
-                    shown_any = true;
-                    egui::CollapsingHeader::new(
-                        RichText::new(&group.name).strong().color(p.text_secondary),
-                    )
-                    .default_open(!group.collapsed)
-                    .show(ui, |ui| {
-                        for pr in members {
-                            self.render_sidebar_project_row(ui, pr, &snap, p);
-                        }
-                    });
-                }
-                let ungrouped: Vec<&Project> = snap
-                    .projects
-                    .iter()
-                    .filter(|pr| pr.group_id.is_none())
-                    .filter(|pr| needle.is_empty() || pr.name.to_lowercase().contains(&needle))
-                    .collect();
-                for pr in ungrouped {
-                    shown_any = true;
-                    self.render_sidebar_project_row(ui, pr, &snap, p);
-                }
-                if !shown_any {
-                    ui.label(
-                        RichText::new("No projects yet.")
-                            .size(12.0)
-                            .color(p.text_muted),
-                    );
-                }
-            });
         }
-    }
 
-    fn render_sidebar_project_row(
-        &mut self,
-        ui: &mut egui::Ui,
-        pr: &Project,
-        snap: &EngineSnapshot,
-        p: &Palette,
-    ) {
-        let running = pr
-            .services
-            .iter()
-            .filter(|s| {
-                snap.statuses
-                    .get(&s.id)
-                    .is_some_and(|st| st.lifecycle == ServiceLifecycle::Running)
-            })
-            .count();
-        let has_err = pr.services.iter().any(|s| {
-            snap.statuses.get(&s.id).is_some_and(|st| {
-                matches!(
-                    st.lifecycle,
-                    ServiceLifecycle::Crashed
-                        | ServiceLifecycle::Failed
-                        | ServiceLifecycle::PortConflict
-                        | ServiceLifecycle::BlockedByDependency
-                )
-            })
-        });
-        let dot_color = if has_err {
-            p.err
-        } else if running > 0 {
-            p.ok
-        } else {
-            p.text_muted
-        };
-        let is_selected = self.active_view == NavView::Projects
-            && self.selected_project_id.as_deref() == Some(pr.id.as_str());
-        ui.horizontal(|ui| {
-            status_dot(ui, dot_color, 8.0);
-            if ui
-                .selectable_label(
-                    is_selected,
-                    format!("{} ({running}/{})", pr.name, pr.services.len()),
-                )
+        // Pinned footer: Quick Add Project + subtle status
+        ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+            ui.add_space(2.0);
+            if secondary_button(ui, p, Some(Icon::Plus), "Add Project")
+                .on_hover_text("Add a local project folder (Cmd+O)")
                 .clicked()
             {
-                self.selected_project_id = Some(pr.id.clone());
-                self.active_view = NavView::Projects;
-                let _ = self.engine.send(EngineCommand::LoadEnvViews {
-                    project_id: pr.id.clone(),
-                });
+                self.open_folder_picker_add_project();
+            }
+            if counts.unapproved > 0 {
+                ui.add_space(SPACE_XS);
+                if ui
+                    .selectable_label(
+                        false,
+                        RichText::new(format!("{} command(s) to review", counts.unapproved))
+                            .size(TEXT_META)
+                            .color(p.warn),
+                    )
+                    .clicked()
+                {
+                    self.active_view = NavView::Services;
+                    self.services_tab = ServicesTab::ProjectServices;
+                }
             }
         });
     }
 
     fn render_topbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let (running, total) = self.running_service_count();
-        let lan_active_count = self
+        let counts = self.counts();
+        let lan_active = self
             .snap
             .as_ref()
             .map(|s| s.statuses.values().filter(|st| st.lan_active).count())
@@ -880,74 +1094,73 @@ impl DevPanelApp {
 
         ui.horizontal_centered(|ui| {
             let title = match self.active_view {
-                NavView::Projects => self
-                    .current_project()
-                    .map(|pr| pr.name.clone())
-                    .unwrap_or_else(|| "Projects".into()),
-                NavView::SystemServices => "System Services & Docker".into(),
-                NavView::Ports => "Native Port Discovery".into(),
-                NavView::History => "History & Workspace Discovery".into(),
-                NavView::Logs => "Merged Logs".into(),
-                NavView::Runtimes => "Runtimes & Shell Environment".into(),
-                NavView::McpSecurity => "MCP & Security".into(),
-                NavView::Settings => "Settings".into(),
+                NavView::Overview => "Overview",
+                NavView::Projects => "Projects",
+                NavView::Services => "Services",
+                NavView::Ports => "Ports",
+                NavView::Activity => "Activity",
+                NavView::Settings => "Settings",
             };
             ui.label(
                 RichText::new(title)
-                    .size(16.0)
+                    .size(TEXT_TITLE)
                     .strong()
                     .color(p.text_primary),
             );
-            pill_badge(
-                ui,
-                &format!("{running}/{total} Running"),
-                if running > 0 { p.ok } else { p.text_muted },
-            );
-            if lan_active_count > 0 {
-                pill_badge(ui, &format!("LAN Active ({lan_active_count})"), p.warn);
+
+            if let Some((ref label, _)) = self.busy_label {
+                ui.add_space(SPACE_SM);
+                ui.spinner();
+                ui.label(RichText::new(label).size(TEXT_META).color(p.text_muted));
+            }
+            if lan_active > 0 {
+                crate::design_system::status_badge(
+                    ui,
+                    Icon::QrCode,
+                    &format!("LAN Active ({lan_active})"),
+                    p.warn,
+                );
             }
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Output").clicked() {
-                    self.drawer_open = !self.drawer_open;
-                }
-                if ui.button("Refresh").clicked() {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if icon_button(ui, p, Icon::Refresh, "Refresh status (Cmd+R)", None).clicked() {
+                    self.set_busy("Refreshing…");
                     let _ = self.engine.send(EngineCommand::RefreshAll);
                 }
-                if ui.button("Stop All").clicked() {
+                if icon_button(
+                    ui,
+                    p,
+                    Icon::Logs,
+                    "Toggle Output Drawer (Cmd+D)",
+                    self.drawer_open.then_some(p.accent),
+                )
+                .clicked()
+                {
+                    self.drawer_open = !self.drawer_open;
+                }
+                if counts.running > 0
+                    && secondary_button(ui, p, Some(Icon::Stop), "Stop All").clicked()
+                {
                     let _ = self.engine.send(EngineCommand::StopAll);
                 }
-                if ui.button("Start All").clicked() {
+                if counts.total_services > counts.running
+                    && secondary_button(ui, p, Some(Icon::Play), "Start All").clicked()
+                {
                     let _ = self.engine.send(EngineCommand::StartAll);
                 }
-                if let Some(ref snap) = self.snap {
-                    let icon = if matches!(snap.config.general.theme, ThemeMode::Light) {
-                        "Dark"
-                    } else {
-                        "Light"
-                    };
-                    if ui.button(icon).clicked() {
-                        let mut cfg = snap.config.clone();
-                        cfg.general.theme = if matches!(cfg.general.theme, ThemeMode::Light) {
-                            ThemeMode::Dark
-                        } else {
-                            ThemeMode::Light
-                        };
-                        let _ = self
-                            .engine
-                            .send(EngineCommand::UpdateAppConfig { config: cfg });
-                    }
-                }
+                kbd_chip(ui, p, "⌘K");
             });
         });
     }
 
     fn render_drawer(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let log_fg = Color32::from_rgb(226, 232, 240);
         ui.horizontal(|ui| {
             if ui
                 .selectable_label(
                     self.drawer_tab == DrawerTab::ServiceLogs,
-                    RichText::new("Service Logs").color(Color32::from_rgb(220, 226, 236)),
+                    RichText::new("Service Logs").color(log_fg),
                 )
                 .clicked()
             {
@@ -957,15 +1170,15 @@ impl DevPanelApp {
                 .selectable_label(
                     self.drawer_tab == DrawerTab::ActionOutput,
                     RichText::new(format!("Action Output ({})", self.action_runs.len()))
-                        .color(Color32::from_rgb(220, 226, 236)),
+                        .color(log_fg),
                 )
                 .clicked()
             {
                 self.drawer_tab = DrawerTab::ActionOutput;
             }
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Close").clicked() {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon_button(ui, p, Icon::Close, "Close drawer (Cmd+D)", Some(log_fg)).clicked() {
                     self.drawer_open = false;
                 }
                 if self.drawer_tab == DrawerTab::ServiceLogs {
@@ -977,28 +1190,32 @@ impl DevPanelApp {
                         });
                         self.drawer_logs.clear();
                     }
-                    if ui.small_button("Copy").clicked() {
+                    let copy_lbl = if self.is_recently_copied("drawer_logs") {
+                        "Copied!"
+                    } else {
+                        "Copy"
+                    };
+                    if ui.small_button(copy_lbl).clicked() {
                         let text: String = self
                             .drawer_logs
                             .iter()
                             .map(|l| l.plain.as_str())
                             .collect::<Vec<_>>()
                             .join("\n");
-                        ui.ctx().copy_text(text);
-                        self.push_toast("Copied service logs to clipboard.", false);
+                        self.copy_with_feedback(
+                            ui.ctx(),
+                            "drawer_logs",
+                            text,
+                            "Copied service logs.",
+                        );
                     }
-                    ui.checkbox(&mut self.log_auto_scroll, "Auto-scroll");
-                    for (lbl, val) in [
-                        ("All", None),
-                        ("Out", Some(LogStream::Stdout)),
-                        ("Err", Some(LogStream::Stderr)),
-                    ] {
-                        if ui
-                            .selectable_label(self.drawer_stream_filter == val, lbl)
-                            .clicked()
-                        {
-                            self.drawer_stream_filter = val;
-                        }
+                    let pause_lbl = if self.log_auto_scroll {
+                        "Pause"
+                    } else {
+                        "Resume"
+                    };
+                    if ui.small_button(pause_lbl).clicked() {
+                        self.log_auto_scroll = !self.log_auto_scroll;
                     }
                     ui.add(
                         egui::TextEdit::singleline(&mut self.drawer_search)
@@ -1022,16 +1239,19 @@ impl DevPanelApp {
                     .stick_to_bottom(self.log_auto_scroll)
                     .show(ui, |ui| {
                         if self.drawer_logs.is_empty() {
-                            ui.label(
-                                RichText::new(
-                                    "No log lines yet. Select a service and click 'Logs'.",
-                                )
-                                .color(p.text_muted),
-                            );
+                            ui.add_space(SPACE_SM);
+                            ui.horizontal(|ui| {
+                                draw_icon(ui, Icon::Logs, 14.0, p.text_muted);
+                                ui.label(
+                                    RichText::new(
+                                        "Logs appear here as soon as a service prints output.",
+                                    )
+                                    .color(Color32::from_rgb(160, 170, 188)),
+                                );
+                            });
                         } else {
                             for entry in &self.drawer_logs {
-                                let job = spans_to_layout_job(&entry.spans, entry.stream, 11.5);
-                                ui.label(job);
+                                ui.label(spans_to_layout_job(&entry.spans, entry.stream, 12.0));
                             }
                         }
                     });
@@ -1043,36 +1263,38 @@ impl DevPanelApp {
                     .and_then(|id| self.action_runs.get(id))
                 {
                     ui.horizontal(|ui| {
-                        let color = match exec.status {
-                            ActionStatus::Running => p.warn,
-                            ActionStatus::Succeeded => p.ok,
-                            ActionStatus::Failed | ActionStatus::Cancelled => p.err,
+                        let (icon, col) = match exec.status {
+                            ActionStatus::Running => (Icon::Clock, p.warn),
+                            ActionStatus::Succeeded => (Icon::Check, p.ok),
+                            ActionStatus::Failed | ActionStatus::Cancelled => (Icon::Alert, p.err),
                         };
-                        pill_badge(ui, &format!("{:?}", exec.status), color);
+                        crate::design_system::status_badge(
+                            ui,
+                            icon,
+                            &format!("{:?}", exec.status),
+                            col,
+                        );
                         ui.label(
                             RichText::new(format!(
-                                "{} — `{}`",
+                                "{}  —  {}",
                                 exec.action_name, exec.command_display
                             ))
-                            .color(Color32::from_rgb(200, 210, 224))
+                            .color(Color32::from_rgb(203, 213, 225))
                             .monospace()
-                            .size(11.5),
+                            .size(12.0),
                         );
-                        if let Some(code) = exec.exit_code {
-                            ui.label(RichText::new(format!("exit {code}")).color(color));
-                        }
                     });
                     egui::ScrollArea::vertical()
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
                             for entry in &exec.output_lines {
-                                ui.label(spans_to_layout_job(&entry.spans, entry.stream, 11.5));
+                                ui.label(spans_to_layout_job(&entry.spans, entry.stream, 12.0));
                             }
                         });
                 } else {
                     ui.label(
-                        RichText::new("Run a custom action to inspect its live output here.")
-                            .color(p.text_muted),
+                        RichText::new("Run any project action to watch its live output here.")
+                            .color(Color32::from_rgb(160, 170, 188)),
                     );
                 }
             }
@@ -1084,23 +1306,31 @@ impl DevPanelApp {
             return;
         }
         egui::Area::new(egui::Id::new("devpanel_toasts"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-18.0, -18.0))
             .show(ctx, |ui| {
                 ui.vertical(|ui| {
                     for toast in &self.toasts {
                         let col = if toast.is_error { p.err } else { p.ok };
+                        let ic = if toast.is_error {
+                            Icon::Alert
+                        } else {
+                            Icon::Check
+                        };
                         egui::Frame::new()
                             .fill(p.bg_card)
-                            .stroke(Stroke::new(1.0, col))
-                            .corner_radius(egui::CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .stroke(Stroke::new(1.0, col.linear_multiply(0.8)))
+                            .corner_radius(CornerRadius::same(9))
+                            .inner_margin(Margin::symmetric(12, 9))
                             .show(ui, |ui| {
-                                ui.set_max_width(420.0);
-                                ui.label(
-                                    RichText::new(&toast.message)
-                                        .color(p.text_primary)
-                                        .size(12.5),
-                                );
+                                ui.set_max_width(400.0);
+                                ui.horizontal(|ui| {
+                                    draw_icon(ui, ic, 14.0, col);
+                                    ui.label(
+                                        RichText::new(&toast.message)
+                                            .color(p.text_primary)
+                                            .size(TEXT_META),
+                                    );
+                                });
                             });
                     }
                 });
@@ -1108,15 +1338,8 @@ impl DevPanelApp {
     }
 }
 
-pub fn render_metric_text(cpu: f32, rss_bytes: u64, children: usize) -> String {
-    format!(
-        "CPU {cpu:.1}% • RAM {} • {children} child",
-        format_bytes(rss_bytes)
-    )
-}
-
 #[allow(dead_code)]
-pub fn _type_anchors(
+pub fn _ui_type_anchors(
     _g: ProjectGroup,
     _pr: StartProfile,
     _d: SystemServiceDef,

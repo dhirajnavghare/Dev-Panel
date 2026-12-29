@@ -392,6 +392,71 @@ impl ConfigStore {
         items
     }
 
+    /// Safely restores a timestamped TOML backup into its matching config file.
+    ///
+    /// SECURITY: Verifies the backup resides strictly inside `backups_dir`, parses as valid TOML
+    /// matching its target schema, and creates a `pre_restore` backup of the live file first.
+    pub fn restore_backup(&self, backup_path: &Path) -> Result<PathBuf> {
+        let safe_backup = crate::security::path_safety::resolve_within_root(
+            &self.paths.backups_dir,
+            backup_path,
+        )?;
+        let fname = safe_backup
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| DevPanelError::Validation("Invalid backup filename".into()))?;
+        let stem = fname.split('.').next().unwrap_or("");
+        let target = match stem {
+            "config" => self.paths.config_file.clone(),
+            "projects" => self.paths.projects_file.clone(),
+            "profiles" => self.paths.profiles_file.clone(),
+            "detectors" => self.paths.detectors_file.clone(),
+            "services" => self.paths.services_file.clone(),
+            "actions" => self.paths.actions_file.clone(),
+            other => {
+                return Err(DevPanelError::Validation(format!(
+                    "Unrecognized backup config stem '{other}'"
+                )));
+            }
+        };
+
+        let raw = fs::read_to_string(&safe_backup).map_err(|source| DevPanelError::IoPath {
+            path: safe_backup.clone(),
+            source,
+        })?;
+        // Ensure valid TOML and validate target schema before touching live file.
+        match stem {
+            "config" => {
+                let parsed: AppConfig = toml::from_str(&raw)
+                    .map_err(|e| DevPanelError::Config(format!("Backup invalid: {e}")))?;
+                validate_app_config(&parsed)?;
+            }
+            "projects" => {
+                let parsed: ProjectsConfig = toml::from_str(&raw)
+                    .map_err(|e| DevPanelError::Config(format!("Backup invalid: {e}")))?;
+                validate_projects_config(&parsed)?;
+            }
+            "profiles" => {
+                let parsed: ProfilesConfig = toml::from_str(&raw)
+                    .map_err(|e| DevPanelError::Config(format!("Backup invalid: {e}")))?;
+                validate_profiles_config(&parsed)?;
+            }
+            _ => {
+                let _: toml::Table = raw
+                    .parse()
+                    .map_err(|e| DevPanelError::Config(format!("Backup TOML invalid: {e}")))?;
+            }
+        }
+
+        if target.exists()
+            && let Ok(current) = fs::read_to_string(&target)
+        {
+            let _ = write_backup_file(&target, &current, &self.paths.backups_dir, "pre_restore");
+        }
+        atomic_write_file(&target, raw.as_bytes(), 0o600)?;
+        Ok(target)
+    }
+
     fn save_toml_atomic<T: Serialize>(
         &self,
         path: &Path,

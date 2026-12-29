@@ -1,0 +1,35 @@
+schema_version = 1
+
+[[groups]]
+id = "grp-work"
+name = "Work Projects"
+collapsed = false
+
+[[groups]]
+id = "grp-oss"
+name = "Open Source"
+collapsed = false
+
+[[profiles]]
+id = "profile-fullstack-web"
+name = "Fullstack Web"
+description = "Launch databases, API backend, queue workers, and frontend dev server."
+service_ids = []
+system_service_ids = ["sys-mysql", "sys-redis"]
+is_template = true
+
+[[profiles]]
+id = "profile-backend-only"
+name = "Backend Only"
+description = "Launch database services and backend APIs without frontend bundlers."
+service_ids = []
+system_service_ids = ["sys-mysql"]
+is_template = true
+
+[[profiles]]
+id = "profile-microservices"
+name = "Microservices & Queues"
+description = "Start RabbitMQ, PostgreSQL, Redis, and Compose-backed APIs."
+service_ids = []
+system_service_ids = ["sys-postgresql-16", "sys-redis", "sys-rabbitmq"]
+is_template = true

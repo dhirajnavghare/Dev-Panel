@@ -1,8 +1,12 @@
 mod app;
+mod design_system;
 mod modals;
+mod onboarding;
 mod theme;
 mod tray;
-mod views;
+mod views_overview;
+mod views_services;
+mod views_settings;
 
 use devpanel_core::config::AppPaths;
 use devpanel_core::runtime::spawn_engine;
@@ -52,18 +56,16 @@ fn build_window_icon() -> Option<egui::IconData> {
                 continue;
             }
             let idx = ((y * size + x) * 4) as usize;
-            // Subtle macOS sapphire-slate gradient background.
             let t = fy / size as f32;
-            let mut r = (30.0 + 18.0 * (1.0 - t)) as u8;
-            let mut g = (42.0 + 44.0 * (1.0 - t)) as u8;
-            let mut b = (76.0 + 82.0 * (1.0 - t)) as u8;
+            let mut r = (24.0 + 20.0 * (1.0 - t)) as u8;
+            let mut g = (36.0 + 52.0 * (1.0 - t)) as u8;
+            let mut b = (68.0 + 92.0 * (1.0 - t)) as u8;
 
-            // Crisp terminal chevron & active dot glyph.
-            let bar_left = (15..=23).contains(&x) && (18..=46).contains(&y);
-            let panel_top = (26..=49).contains(&x) && (18..=24).contains(&y);
-            let status_dot = ((fx - 31.0).powi(2) + (fy - 34.0).powi(2)).sqrt() <= 4.5;
+            let bar_left = (15..=22).contains(&x) && (18..=46).contains(&y);
+            let panel_top = (25..=49).contains(&x) && (18..=24).contains(&y);
+            let status_dot = ((fx - 30.0).powi(2) + (fy - 34.0).powi(2)).sqrt() <= 4.2;
             let line1 = (38..=49).contains(&x) && (32..=36).contains(&y);
-            let line2 = (27..=45).contains(&x) && (41..=45).contains(&y);
+            let line2 = (26..=45).contains(&x) && (41..=45).contains(&y);
 
             if bar_left || panel_top || line1 || line2 {
                 r = 240;

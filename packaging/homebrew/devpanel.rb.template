@@ -1,0 +1,26 @@
+# Homebrew Cask template for DevPanel (DRAFT — do NOT submit to homebrew/cask
+# until releases are signed with an Apple Developer ID certificate and notarized).
+# For unsigned/ad-hoc community releases, publish in a personal tap instead:
+#   brew tap dhirajnavghare/tap
+#   brew install --cask dhirajnavghare/tap/devpanel
+
+cask "devpanel" do
+  version "0.1.0"
+  sha256 "REPLACE_WITH_REAL_RELEASE_SHA256"
+
+  url "https://github.com/dhirajnavghare/Dev-Panel/releases/download/v#{version}/DevPanel-v#{version}-macos-arm64.tar.gz"
+  name "DevPanel"
+  desc "Native macOS control center for local development environments"
+  homepage "https://github.com/dhirajnavghare/Dev-Panel"
+
+  depends_on arch: :arm64
+  depends_on macos: ">= :ventura"
+
+  app "DevPanel.app"
+  binary "#{appdir}/DevPanel.app/Contents/MacOS/devpanel-mcp"
+
+  zap trash: [
+    "~/.config/devpanel",
+    "~/Library/Application Support/DevPanel",
+  ]
+end

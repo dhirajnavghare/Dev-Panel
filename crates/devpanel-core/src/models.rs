@@ -94,6 +94,8 @@ pub struct GeneralSettings {
     pub preferred_shell: Option<String>,
     #[serde(default)]
     pub preferred_editor: Option<String>,
+    #[serde(default)]
+    pub onboarding_completed: bool,
 }
 
 fn default_theme() -> ThemeMode {
@@ -111,6 +113,7 @@ impl Default for GeneralSettings {
             capture_login_shell_env: true,
             preferred_shell: None,
             preferred_editor: None,
+            onboarding_completed: false,
         }
     }
 }

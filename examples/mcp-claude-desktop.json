@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "devpanel": {
+      "command": "/Applications/DevPanel.app/Contents/MacOS/devpanel-mcp",
+      "args": []
+    }
+  }
+}
