@@ -54,7 +54,7 @@ libproc = "0.15"
 sysinfo = "0.38"
 
 # GUI
-eframe = "0.34"
+eframe = "0.35"
 egui = "0.34"
 rfd = "0.18"
 tray-icon = "0.29"
