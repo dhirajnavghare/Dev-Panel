@@ -419,9 +419,11 @@ pub fn render_quick_launcher(app: &mut DevPanelApp, ctx: &egui::Context, p: &Pal
                     egui::TextEdit::singleline(&mut app.launcher.query)
                         .hint_text("Search apps, projects, files, favorites, clipboard, processes…")
                         .frame(egui::Frame::NONE)
-                        .desired_width(ui.available_width() - 48.0),
+                        .desired_width((ui.available_width() - 48.0).max(120.0)),
                 );
-                te.request_focus();
+                if ctx.memory(|m| m.focused().is_none()) {
+                    te.request_focus();
+                }
                 kbd_chip(ui, p, "Esc");
             });
             ui.separator();

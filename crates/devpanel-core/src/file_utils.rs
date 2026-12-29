@@ -387,7 +387,11 @@ fn safe_archive_rel_path(name: &str) -> Result<PathBuf> {
     Ok(clean)
 }
 
+const MAX_ARCHIVE_FILE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB per extracted file
+const MAX_ARCHIVE_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB total extracted data
+
 pub fn create_zip_archive(sources: &[PathBuf], output_zip: &Path) -> Result<usize> {
+    let out_canon = output_zip.canonicalize().ok();
     let file = File::create(output_zip)?;
     let mut zw = zip::ZipWriter::new(file);
     let opts = zip::write::SimpleFileOptions::default()
@@ -398,6 +402,12 @@ pub fn create_zip_archive(sources: &[PathBuf], output_zip: &Path) -> Result<usiz
         for entry in WalkDir::new(src).follow_links(false).into_iter().flatten() {
             let p = entry.path();
             if p.is_file() {
+                // Skip self-packing if output archive resides inside a source folder.
+                if let Some(ref oc) = out_canon
+                    && p.canonicalize().ok().as_ref() == Some(oc)
+                {
+                    continue;
+                }
                 let rel = p.strip_prefix(base_parent).unwrap_or(p);
                 let name = rel.to_string_lossy().replace('\\', "/");
                 zw.start_file(name, opts)
@@ -419,8 +429,9 @@ pub fn extract_zip_safe(zip_path: &Path, dest_dir: &Path) -> Result<usize> {
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| DevPanelError::Validation(format!("Invalid ZIP archive: {e}")))?;
     let mut extracted = 0usize;
+    let mut total_written = 0u64;
     for i in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(i)
             .map_err(|e| DevPanelError::Validation(format!("ZIP read error: {e}")))?;
         let entry_name = entry
@@ -438,7 +449,21 @@ pub fn extract_zip_safe(zip_path: &Path, dest_dir: &Path) -> Result<usize> {
                 fs::create_dir_all(parent)?;
             }
             let mut out = File::create(&target)?;
-            io::copy(&mut entry, &mut out)?;
+            let mut limited = entry.take(MAX_ARCHIVE_FILE_BYTES + 1);
+            let copied = io::copy(&mut limited, &mut out)?;
+            if copied > MAX_ARCHIVE_FILE_BYTES {
+                let _ = fs::remove_file(&target);
+                return Err(DevPanelError::Security(
+                    "Archive entry exceeded 512 MiB extraction safety cap.".into(),
+                ));
+            }
+            total_written = total_written.saturating_add(copied);
+            if total_written > MAX_ARCHIVE_TOTAL_BYTES {
+                let _ = fs::remove_file(&target);
+                return Err(DevPanelError::Security(
+                    "Archive exceeded 2 GiB total extraction safety cap.".into(),
+                ));
+            }
             extracted += 1;
         }
     }
@@ -473,8 +498,9 @@ pub fn extract_tar_gz_safe(tgz_path: &Path, dest_dir: &Path) -> Result<usize> {
     let dec = GzDecoder::new(file);
     let mut archive = tar::Archive::new(dec);
     let mut count = 0usize;
+    let mut total_written = 0u64;
     for entry_res in archive.entries()? {
-        let mut entry = entry_res?;
+        let entry = entry_res?;
         let rel = safe_archive_rel_path(&entry.path()?.to_string_lossy())?;
         if rel.as_os_str().is_empty() {
             continue;
@@ -486,7 +512,22 @@ pub fn extract_tar_gz_safe(tgz_path: &Path, dest_dir: &Path) -> Result<usize> {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
-            entry.unpack(&target)?;
+            let mut out = File::create(&target)?;
+            let mut limited = entry.take(MAX_ARCHIVE_FILE_BYTES + 1);
+            let copied = io::copy(&mut limited, &mut out)?;
+            if copied > MAX_ARCHIVE_FILE_BYTES {
+                let _ = fs::remove_file(&target);
+                return Err(DevPanelError::Security(
+                    "TAR entry exceeded 512 MiB extraction safety cap.".into(),
+                ));
+            }
+            total_written = total_written.saturating_add(copied);
+            if total_written > MAX_ARCHIVE_TOTAL_BYTES {
+                let _ = fs::remove_file(&target);
+                return Err(DevPanelError::Security(
+                    "TAR archive exceeded 2 GiB total extraction safety cap.".into(),
+                ));
+            }
             count += 1;
         }
     }

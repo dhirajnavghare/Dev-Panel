@@ -21,6 +21,8 @@ pub struct Palette {
     pub text_secondary: Color32,
     pub text_muted: Color32,
     pub accent: Color32,
+    /// Solid button fill color guaranteeing >= 4.5:1 contrast with white label text.
+    pub accent_fill: Color32,
     pub accent_soft: Color32,
     pub ok: Color32,
     pub warn: Color32,
@@ -52,8 +54,9 @@ impl Palette {
                 border_strong: Color32::from_rgb(63, 71, 88),
                 text_primary: Color32::from_rgb(238, 241, 246),
                 text_secondary: Color32::from_rgb(188, 197, 212),
-                text_muted: Color32::from_rgb(148, 160, 180), // High contrast on dark cards
-                accent: Color32::from_rgb(59, 130, 246),
+                text_muted: Color32::from_rgb(152, 164, 184), // WCAG 2.2 AA (>= 4.5:1) on dark surfaces
+                accent: Color32::from_rgb(96, 165, 250), // WCAG AA text/icon accent on dark cards
+                accent_fill: Color32::from_rgb(37, 99, 235), // 5.17:1 with white button text
                 accent_soft: Color32::from_rgba_unmultiplied(59, 130, 246, 36),
                 ok: Color32::from_rgb(52, 211, 153),
                 warn: Color32::from_rgb(251, 191, 36),
@@ -72,14 +75,15 @@ impl Palette {
                 border: Color32::from_rgb(215, 220, 229),
                 border_strong: Color32::from_rgb(189, 197, 211),
                 text_primary: Color32::from_rgb(23, 27, 34),
-                text_secondary: Color32::from_rgb(67, 77, 95),
-                text_muted: Color32::from_rgb(91, 102, 122), // Crisp readable light-mode metadata
-                accent: Color32::from_rgb(37, 99, 235),
-                accent_soft: Color32::from_rgba_unmultiplied(37, 99, 235, 24),
-                ok: Color32::from_rgb(14, 138, 94),
-                warn: Color32::from_rgb(180, 105, 8),
-                err: Color32::from_rgb(201, 47, 47),
-                info: Color32::from_rgb(11, 116, 184),
+                text_secondary: Color32::from_rgb(63, 72, 90),
+                text_muted: Color32::from_rgb(85, 95, 114), // WCAG 2.2 AA (>= 4.5:1) on light surfaces
+                accent: Color32::from_rgb(29, 78, 216),     // WCAG AA everywhere incl. sidebar
+                accent_fill: Color32::from_rgb(29, 78, 216), // 6.70:1 with white button text
+                accent_soft: Color32::from_rgba_unmultiplied(29, 78, 216, 24),
+                ok: Color32::from_rgb(10, 112, 75),
+                warn: Color32::from_rgb(146, 80, 6),
+                err: Color32::from_rgb(185, 28, 28),
+                info: Color32::from_rgb(7, 96, 158),
             }
         }
     }
@@ -171,8 +175,17 @@ pub fn apply_theme(ctx: &egui::Context, p: &Palette) {
         color: Color32::from_black_alpha(if p.dark { 140 } else { 44 }),
     };
     ctx.set_visuals(visuals);
+    ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if p.dark {
+        egui::SystemTheme::Dark
+    } else {
+        egui::SystemTheme::Light
+    }));
 
     let mut style = (*ctx.global_style()).clone();
+    // Respect macOS Accessibility "Reduce Motion" setting.
+    if macos_reduce_motion_enabled() {
+        style.animation_time = 0.0;
+    }
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.interact_size.y = 26.0;
@@ -250,4 +263,22 @@ pub fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{mb:.0} MB")
     }
+}
+
+/// Checks macOS Accessibility "Reduce Motion" preference once at runtime (non-intrusive read).
+pub fn macos_reduce_motion_enabled() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = std::process::Command::new("/usr/bin/defaults")
+                .args(["read", "com.apple.universalaccess", "reduceMotion"])
+                .output()
+                && out.status.success()
+            {
+                return String::from_utf8_lossy(&out.stdout).trim() == "1";
+            }
+        }
+        false
+    })
 }

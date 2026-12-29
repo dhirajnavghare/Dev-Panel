@@ -95,78 +95,141 @@ pub fn render_overview(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
         ui.add_space(SPACE_SM);
     }
 
-    // Top KPI row (only meaningful, actionable metrics)
-    ui.horizontal_wrapped(|ui| {
-        metric_tile(
-            ui,
-            p,
-            Icon::Services,
-            "Running Services",
-            &format!("{}", counts.running),
-            &format!("of {} configured", counts.total_services),
-            if counts.running > 0 {
-                p.ok
-            } else {
-                p.text_muted
-            },
-        );
-        metric_tile(
-            ui,
-            p,
-            Icon::Projects,
-            "Active Projects",
-            &format!("{}", counts.active_projects),
-            &format!("of {} total", counts.total_projects),
-            if counts.active_projects > 0 {
-                p.accent
-            } else {
-                p.text_muted
-            },
-        );
-        let health_label = if counts.issues > 0 {
-            "Needs Attention"
-        } else if snap.doctor.warning_count > 0 {
-            "Good (Tips)"
-        } else {
-            "Healthy"
-        };
-        let health_color = if counts.issues > 0 {
-            p.err
-        } else if snap.doctor.warning_count > 0 {
-            p.warn
-        } else {
-            p.ok
-        };
-        metric_tile(
-            ui,
-            p,
-            Icon::Heart,
-            "System Health",
-            health_label,
-            &format!(
-                "{} OK · {} warn · {} issue",
-                snap.doctor.ok_count, snap.doctor.warning_count, snap.doctor.error_count
-            ),
-            health_color,
-        );
-        metric_tile(
-            ui,
-            p,
-            Icon::Ports,
-            "Port Conflicts",
-            &format!("{}", counts.port_conflicts),
-            if counts.port_conflicts == 0 {
-                "All clear"
-            } else {
-                "Click Ports to resolve"
-            },
-            if counts.port_conflicts == 0 {
-                p.ok
-            } else {
-                p.err
-            },
-        );
-    });
+    // Top KPI row: balanced 4-column grid (wraps cleanly to 2x2 on narrow widths)
+    let health_label = if counts.issues > 0 {
+        "Needs Attention"
+    } else if snap.doctor.warning_count > 0 {
+        "Good (Tips)"
+    } else {
+        "Healthy"
+    };
+    let health_color = if counts.issues > 0 {
+        p.err
+    } else if snap.doctor.warning_count > 0 {
+        p.warn
+    } else {
+        p.ok
+    };
+    if ui.available_width() >= 760.0 {
+        ui.columns(4, |cols| {
+            metric_tile(
+                &mut cols[0],
+                p,
+                Icon::Services,
+                "Running Services",
+                &format!("{}", counts.running),
+                &format!("of {} configured", counts.total_services),
+                if counts.running > 0 {
+                    p.ok
+                } else {
+                    p.text_muted
+                },
+            );
+            metric_tile(
+                &mut cols[1],
+                p,
+                Icon::Projects,
+                "Active Projects",
+                &format!("{}", counts.active_projects),
+                &format!("of {} total", counts.total_projects),
+                if counts.active_projects > 0 {
+                    p.accent
+                } else {
+                    p.text_muted
+                },
+            );
+            metric_tile(
+                &mut cols[2],
+                p,
+                Icon::Heart,
+                "System Health",
+                health_label,
+                &format!(
+                    "{} OK · {} warn · {} issue",
+                    snap.doctor.ok_count, snap.doctor.warning_count, snap.doctor.error_count
+                ),
+                health_color,
+            );
+            metric_tile(
+                &mut cols[3],
+                p,
+                Icon::Ports,
+                "Port Conflicts",
+                &format!("{}", counts.port_conflicts),
+                if counts.port_conflicts == 0 {
+                    "All clear"
+                } else {
+                    "Click Ports to resolve"
+                },
+                if counts.port_conflicts == 0 {
+                    p.ok
+                } else {
+                    p.err
+                },
+            );
+        });
+    } else {
+        ui.columns(2, |cols| {
+            metric_tile(
+                &mut cols[0],
+                p,
+                Icon::Services,
+                "Running Services",
+                &format!("{}", counts.running),
+                &format!("of {} configured", counts.total_services),
+                if counts.running > 0 {
+                    p.ok
+                } else {
+                    p.text_muted
+                },
+            );
+            metric_tile(
+                &mut cols[1],
+                p,
+                Icon::Projects,
+                "Active Projects",
+                &format!("{}", counts.active_projects),
+                &format!("of {} total", counts.total_projects),
+                if counts.active_projects > 0 {
+                    p.accent
+                } else {
+                    p.text_muted
+                },
+            );
+        });
+        ui.add_space(SPACE_SM);
+        ui.columns(2, |cols| {
+            metric_tile(
+                &mut cols[0],
+                p,
+                Icon::Heart,
+                "System Health",
+                health_label,
+                &format!(
+                    "{} OK · {} warn · {} issue",
+                    snap.doctor.ok_count, snap.doctor.warning_count, snap.doctor.error_count
+                ),
+                health_color,
+            );
+            metric_tile(
+                &mut cols[1],
+                p,
+                Icon::Ports,
+                "Port Conflicts",
+                &format!("{}", counts.port_conflicts),
+                if counts.port_conflicts == 0 {
+                    "All clear"
+                } else {
+                    "Click Ports to resolve"
+                },
+                if counts.port_conflicts == 0 {
+                    p.ok
+                } else {
+                    p.err
+                },
+            );
+        });
+    }
 
     ui.add_space(SPACE_LG);
 
@@ -196,10 +259,31 @@ pub fn render_overview(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
         ui.add_space(SPACE_LG);
     } else {
         // Issues alert if anything is wrong (answers "Is anything wrong?")
-        if counts.issues > 0 || counts.unapproved > 0 || !snap.docker.any_daemon_ready {
+        let show_unapproved = app.notify_on_approval && counts.unapproved > 0;
+        let show_port_warn = app.notify_on_port_conflict && counts.port_conflicts > 0;
+        if counts.issues > 0 || show_unapproved || show_port_warn || !snap.docker.any_daemon_ready {
             card(p).show(ui, |ui| {
                 section_header(ui, p, "Recommended Next Steps", None);
                 ui.add_space(SPACE_SM);
+                if show_port_warn {
+                    ui.horizontal(|ui| {
+                        draw_icon(ui, Icon::Ports, 15.0, p.warn);
+                        ui.label(
+                            RichText::new(format!(
+                                "{} port conflict(s) detected across configured services.",
+                                counts.port_conflicts
+                            ))
+                            .size(TEXT_BODY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if secondary_button(ui, p, Some(Icon::Ports), "Inspect Ports").clicked()
+                            {
+                                app.active_view = NavView::Ports;
+                                let _ = app.engine.send(EngineCommand::RefreshPorts);
+                            }
+                        });
+                    });
+                }
                 if counts.issues > 0 {
                     ui.horizontal(|ui| {
                         draw_icon(ui, Icon::Alert, 15.0, p.err);
@@ -218,7 +302,7 @@ pub fn render_overview(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                         });
                     });
                 }
-                if counts.unapproved > 0 {
+                if show_unapproved {
                     ui.horizontal(|ui| {
                         draw_icon(ui, Icon::Shield, 15.0, p.warn);
                         ui.label(
@@ -276,7 +360,12 @@ pub fn render_overview(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                 });
                 ui.add_space(SPACE_SM);
                 let mut recent: Vec<Project> = snap.projects.clone();
-                recent.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                let favs = &snap.config.favorite_project_ids;
+                recent.sort_by(|a, b| {
+                    let af = favs.contains(&a.id);
+                    let bf = favs.contains(&b.id);
+                    bf.cmp(&af).then_with(|| b.updated_at.cmp(&a.updated_at))
+                });
                 for pr in recent.iter().take(5) {
                     let running = pr
                         .services
@@ -620,6 +709,34 @@ fn render_projects_workspace(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                             .strong()
                             .color(p.text_primary),
                     );
+                    let is_fav_proj = snap.config.favorite_project_ids.contains(&project.id);
+                    if icon_button(
+                        ui,
+                        p,
+                        Icon::Heart,
+                        if is_fav_proj {
+                            "Unfavorite project"
+                        } else {
+                            "Favorite project"
+                        },
+                        is_fav_proj.then_some(p.warn),
+                    )
+                    .clicked()
+                    {
+                        let mut cfg = snap.config.clone();
+                        if let Some(pos) = cfg
+                            .favorite_project_ids
+                            .iter()
+                            .position(|id| id == &project.id)
+                        {
+                            cfg.favorite_project_ids.remove(pos);
+                        } else {
+                            cfg.favorite_project_ids.push(project.id.clone());
+                        }
+                        let _ = app
+                            .engine
+                            .send(EngineCommand::UpdateAppConfig { config: cfg });
+                    }
                     for stack in &project.detected_stacks {
                         status_badge(ui, Icon::Layers, stack.display_name(), p.accent);
                     }

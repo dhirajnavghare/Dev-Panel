@@ -65,11 +65,14 @@ pub struct UtilitiesState {
 
     pub sys_tab: SysUtilTab,
     pub sys_summary: Option<SystemSummary>,
+    pub sys_rx: Option<std::sync::mpsc::Receiver<SystemSummary>>,
     pub public_ip: Option<String>,
+    pub public_ip_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     pub dns_text: Option<String>,
     pub tcp_host: String,
     pub tcp_port: String,
     pub tcp_result: Option<String>,
+    pub tcp_rx: Option<std::sync::mpsc::Receiver<Result<u128, String>>>,
     pub hosts: Vec<HostEntry>,
     pub new_host_ip: String,
     pub new_host_name: String,
@@ -105,11 +108,14 @@ impl Default for UtilitiesState {
             sync_plan: Vec::new(),
             sys_tab: SysUtilTab::Overview,
             sys_summary: None,
+            sys_rx: None,
             public_ip: None,
+            public_ip_rx: None,
             dns_text: None,
             tcp_host: "localhost".into(),
             tcp_port: "8080".into(),
             tcp_result: None,
+            tcp_rx: None,
             hosts: Vec::new(),
             new_host_ip: "127.0.0.1".into(),
             new_host_name: "local.test".into(),
@@ -480,8 +486,39 @@ pub fn render_file_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
 // =========================================================================
 
 pub fn render_system_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
-    if app.utils_state.sys_summary.is_none() {
-        app.utils_state.sys_summary = Some(collect_system_summary());
+    // Poll non-blocking background network lookups.
+    if let Some(ref rx) = app.utils_state.public_ip_rx
+        && let Ok(res) = rx.try_recv()
+    {
+        match res {
+            Ok(ip) => app.utils_state.public_ip = Some(ip),
+            Err(e) => app.push_toast(e, true),
+        }
+        app.utils_state.public_ip_rx = None;
+    }
+    if let Some(ref rx) = app.utils_state.tcp_rx
+        && let Ok(res) = rx.try_recv()
+    {
+        app.utils_state.tcp_result = Some(match res {
+            Ok(ms) => format!("Reachable in {ms} ms"),
+            Err(e) => format!("Failed: {e}"),
+        });
+        app.utils_state.tcp_rx = None;
+    }
+
+    if let Some(ref rx) = app.utils_state.sys_rx
+        && let Ok(summary) = rx.try_recv()
+    {
+        app.utils_state.sys_summary = Some(summary);
+        app.utils_state.sys_rx = None;
+    }
+
+    if app.utils_state.sys_summary.is_none() && app.utils_state.sys_rx.is_none() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(collect_system_summary());
+        });
+        app.utils_state.sys_rx = Some(rx);
         app.utils_state.hosts = read_hosts_file();
         app.utils_state.ssh_aliases = list_ssh_aliases();
         app.utils_state.ssh_pubkeys = list_ssh_public_keys();
@@ -518,8 +555,16 @@ pub fn render_system_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                             )),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if secondary_button(ui, p, Some(Icon::Refresh), "Refresh").clicked() {
-                                app.utils_state.sys_summary = Some(collect_system_summary());
+                            if app.utils_state.sys_rx.is_some() {
+                                ui.spinner();
+                            } else if secondary_button(ui, p, Some(Icon::Refresh), "Refresh")
+                                .clicked()
+                            {
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(collect_system_summary());
+                                });
+                                app.utils_state.sys_rx = Some(rx);
                             }
                         });
                     });
@@ -565,6 +610,13 @@ pub fn render_system_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                         ui.label(RichText::new(item).monospace().size(TEXT_CAPTION));
                     }
                 });
+            } else {
+                card(p).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Loading macOS system summary…");
+                    });
+                });
             }
         }
         SysUtilTab::Network => {
@@ -582,13 +634,23 @@ pub fn render_system_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                         .strong(),
                 );
                 ui.horizontal_wrapped(|ui| {
-                    if secondary_button(ui, p, Some(Icon::Ports), "Lookup Public IP (on demand)")
-                        .clicked()
+                    if app.utils_state.public_ip_rx.is_some() {
+                        ui.spinner();
+                        ui.label(RichText::new("Looking up public IP…").size(TEXT_META));
+                    } else if secondary_button(
+                        ui,
+                        p,
+                        Some(Icon::Ports),
+                        "Lookup Public IP (on demand)",
+                    )
+                    .clicked()
                     {
-                        match lookup_public_ip_on_demand() {
-                            Ok(ip) => app.utils_state.public_ip = Some(ip),
-                            Err(e) => app.push_toast(e.to_string(), true),
-                        }
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        std::thread::spawn(move || {
+                            let _ =
+                                tx.send(lookup_public_ip_on_demand().map_err(|e| e.to_string()));
+                        });
+                        app.utils_state.public_ip_rx = Some(rx);
                     }
                     if secondary_button(ui, p, Some(Icon::Refresh), "Flush User DNS Cache")
                         .clicked()
@@ -622,15 +684,19 @@ pub fn render_system_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                         egui::TextEdit::singleline(&mut app.utils_state.tcp_port)
                             .desired_width(70.0),
                     );
-                    if primary_button(ui, p, Some(Icon::Check), "Test TCP").clicked()
+                    if app.utils_state.tcp_rx.is_some() {
+                        ui.spinner();
+                    } else if primary_button(ui, p, Some(Icon::Check), "Test TCP").clicked()
                         && let Ok(port) = app.utils_state.tcp_port.trim().parse::<u16>()
                     {
-                        match check_tcp_connectivity(&app.utils_state.tcp_host, port) {
-                            Ok(ms) => {
-                                app.utils_state.tcp_result = Some(format!("Reachable in {ms} ms"))
-                            }
-                            Err(e) => app.utils_state.tcp_result = Some(format!("Failed: {e}")),
-                        }
+                        let host = app.utils_state.tcp_host.clone();
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(
+                                check_tcp_connectivity(&host, port).map_err(|e| e.to_string()),
+                            );
+                        });
+                        app.utils_state.tcp_rx = Some(rx);
                     }
                 });
                 if let Some(ref res) = app.utils_state.tcp_result {
@@ -688,8 +754,21 @@ pub fn render_system_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                         .color(if h.enabled { p.text_primary } else { p.text_muted }),
                     );
                 }
-                if let Some(ref prev) = app.utils_state.hosts_preview {
+                if let Some(prev) = app.utils_state.hosts_preview.clone() {
                     subtle_panel(p).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if secondary_button(ui, p, Some(Icon::Copy), "Copy Preview").clicked() {
+                                app.copy_with_feedback(
+                                    ui.ctx(),
+                                    "hosts_preview",
+                                    prev.clone(),
+                                    "Copied /etc/hosts preview.",
+                                );
+                            }
+                            if secondary_button(ui, p, None, "Clear Preview").clicked() {
+                                app.utils_state.hosts_preview = None;
+                            }
+                        });
                         ui.label(RichText::new(prev).monospace().size(TEXT_CAPTION));
                     });
                 }

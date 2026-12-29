@@ -14,8 +14,8 @@ use crate::theme::{Palette, format_bytes};
 use devpanel_core::files::{
     DirEntryInfo, ExplorerTab, FileClipboard, FileClipboardOp, ListDirOptions, PathCopyFormat,
     SortField, ViewMode, breadcrumbs, calculate_dir_size, copy_items_to_dir, create_dir,
-    create_file, duplicate_item, format_path, inspect_entry, list_dir, move_items_to_dir,
-    rename_item, search_files, trash_items,
+    create_file, duplicate_item, format_path, list_dir, move_items_to_dir, rename_item,
+    search_files, trash_items,
 };
 use devpanel_core::macos_native::{
     IdeCandidate, detect_installed_ides, discover_open_with_apps, open_in_terminal,
@@ -274,27 +274,41 @@ pub fn render_file_explorer(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
     // --- Navigation & Editable Path Bar + Breadcrumbs ---
     card(p).show(ui, |ui| {
         ui.horizontal(|ui| {
-            if icon_button(ui, p, Icon::Restart, "Back", None).clicked()
-                && app.explorer.tabs[app.explorer.active_tab].go_back()
-            {
-                let d = app.explorer.current_dir();
-                app.explorer.path_input = d.to_string_lossy().into_owned();
-                app.explorer.dirty = true;
-            }
-            if icon_button(ui, p, Icon::ExternalLink, "Forward", None).clicked()
-                && app.explorer.tabs[app.explorer.active_tab].go_forward()
-            {
-                let d = app.explorer.current_dir();
-                app.explorer.path_input = d.to_string_lossy().into_owned();
-                app.explorer.dirty = true;
-            }
-            if icon_button(ui, p, Icon::Folder, "Parent directory", None).clicked()
-                && app.explorer.tabs[app.explorer.active_tab].go_parent()
-            {
-                let d = app.explorer.current_dir();
-                app.explorer.path_input = d.to_string_lossy().into_owned();
-                app.explorer.dirty = true;
-            }
+            let can_back = !app.explorer.tabs[app.explorer.active_tab]
+                .back_stack
+                .is_empty();
+            let can_fwd = !app.explorer.tabs[app.explorer.active_tab]
+                .forward_stack
+                .is_empty();
+            let can_up = app.explorer.current_dir().parent().is_some();
+
+            ui.add_enabled_ui(can_back, |ui| {
+                if icon_button(ui, p, Icon::ArrowLeft, "Back", None).clicked()
+                    && app.explorer.tabs[app.explorer.active_tab].go_back()
+                {
+                    let d = app.explorer.current_dir();
+                    app.explorer.path_input = d.to_string_lossy().into_owned();
+                    app.explorer.dirty = true;
+                }
+            });
+            ui.add_enabled_ui(can_fwd, |ui| {
+                if icon_button(ui, p, Icon::ArrowRight, "Forward", None).clicked()
+                    && app.explorer.tabs[app.explorer.active_tab].go_forward()
+                {
+                    let d = app.explorer.current_dir();
+                    app.explorer.path_input = d.to_string_lossy().into_owned();
+                    app.explorer.dirty = true;
+                }
+            });
+            ui.add_enabled_ui(can_up, |ui| {
+                if icon_button(ui, p, Icon::ArrowUp, "Parent directory", None).clicked()
+                    && app.explorer.tabs[app.explorer.active_tab].go_parent()
+                {
+                    let d = app.explorer.current_dir();
+                    app.explorer.path_input = d.to_string_lossy().into_owned();
+                    app.explorer.dirty = true;
+                }
+            });
             if icon_button(ui, p, Icon::Refresh, "Refresh", None).clicked() {
                 app.explorer.dirty = true;
             }
@@ -303,7 +317,7 @@ pub fn render_file_explorer(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                 egui::TextEdit::singleline(&mut app.explorer.path_input)
                     .font(egui::TextStyle::Monospace)
                     .hint_text("Absolute path (paste & press Enter)…")
-                    .desired_width(ui.available_width() - 190.0),
+                    .desired_width((ui.available_width() - 190.0).max(120.0)),
             );
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 let target = PathBuf::from(app.explorer.path_input.trim());
@@ -387,11 +401,16 @@ pub fn render_file_explorer(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                     app.explorer.start_recursive_search();
                 }
             }
-            ui.add(
-                egui::TextEdit::singleline(&mut app.explorer.ext_filter_input)
-                    .hint_text("ext (e.g. rs)")
-                    .desired_width(88.0),
-            );
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut app.explorer.ext_filter_input)
+                        .hint_text("ext (e.g. rs)")
+                        .desired_width(88.0),
+                )
+                .changed()
+            {
+                app.explorer.dirty = true;
+            }
             if ui
                 .checkbox(&mut app.explorer.opts.show_hidden, "Hidden")
                 .changed()
@@ -972,8 +991,6 @@ fn render_inspector(
                 }
             }
         });
-        // Re-inspect helper to silence unused import warning if needed
-        let _ = inspect_entry;
     });
 }
 
