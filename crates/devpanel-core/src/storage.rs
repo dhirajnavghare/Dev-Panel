@@ -157,7 +157,7 @@ pub fn scan_storage(root: &Path, max_depth: usize, cancel: &Arc<AtomicBool>) -> 
         }
     }
 
-    file_items.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    file_items.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
     file_items.truncate(40);
     report.large_files = file_items;
 
@@ -174,7 +174,7 @@ pub fn scan_storage(root: &Path, max_depth: usize, cancel: &Arc<AtomicBool>) -> 
             is_dir: true,
         })
         .collect();
-    top_dirs.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    top_dirs.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
     top_dirs.truncate(30);
     report.large_dirs = top_dirs;
 
@@ -193,7 +193,7 @@ pub fn scan_storage(root: &Path, max_depth: usize, cancel: &Arc<AtomicBool>) -> 
             }
         }
     }
-    children.sort_by(|a, b| b.2.cmp(&a.2));
+    children.sort_by_key(|a| std::cmp::Reverse(a.2));
     children.truncate(16);
     report.treemap = build_treemap_rects(&children);
 
@@ -202,7 +202,7 @@ pub fn scan_storage(root: &Path, max_depth: usize, cancel: &Arc<AtomicBool>) -> 
         dc.size_bytes = dir_sizes.get(&dc.path).copied().unwrap_or(0);
     }
     dev_caches.retain(|c| c.size_bytes > 0);
-    dev_caches.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    dev_caches.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
     report.dev_caches = dev_caches;
 
     // Empty directories.
@@ -279,7 +279,7 @@ fn find_duplicates_from_buckets(
             }
         }
     }
-    groups.sort_by(|a, b| b.recoverable_bytes.cmp(&a.recoverable_bytes));
+    groups.sort_by_key(|a| std::cmp::Reverse(a.recoverable_bytes));
     groups.truncate(25);
     groups
 }

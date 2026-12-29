@@ -436,7 +436,7 @@ pub fn render_quick_launcher(app: &mut DevPanelApp, ctx: &egui::Context, p: &Pal
         }
     }
 
-    hits.sort_by(|a, b| b.score.cmp(&a.score));
+    hits.sort_by_key(|a| std::cmp::Reverse(a.score));
     hits.truncate(30);
     if !hits.is_empty() {
         app.launcher.selected_idx = app.launcher.selected_idx.min(hits.len() - 1);

@@ -214,7 +214,7 @@ pub fn discover_open_with_apps() -> Vec<IdeCandidate> {
             }
         }
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     out.dedup_by(|a, b| a.app_path == b.app_path);
     out
 }
