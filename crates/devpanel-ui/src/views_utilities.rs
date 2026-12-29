@@ -1,0 +1,787 @@
+//! Independent File Utilities & safe System / Network Utilities views.
+
+use crate::app::DevPanelApp;
+use crate::design_system::{
+    Icon, SPACE_SM, SPACE_XS, TEXT_BODY, TEXT_CAPTION, TEXT_META, TEXT_MONO, card, draw_icon,
+    primary_button, secondary_button, section_header, segmented_tabs, status_badge, subtle_panel,
+};
+use crate::theme::{Palette, format_bytes};
+use devpanel_core::file_utils::{
+    BatchRenameRule, BinaryCompareResult, DiffKind, DiffLine, DirCompareItem, FileHashes,
+    RenamePreviewItem, apply_batch_rename, apply_folder_sync, compare_binary_files,
+    compare_directories, create_tar_gz_archive, create_zip_archive, diff_text_files,
+    extract_tar_gz_safe, extract_zip_safe, has_7z_cli, hash_file_all, preview_batch_rename,
+    preview_folder_sync,
+};
+use devpanel_core::system_utils::{
+    HostEntry, SshHostAlias, SystemSummary, check_tcp_connectivity, collect_system_summary,
+    flush_user_dns_cache, format_hosts_preview, inspect_certificate_file, list_ssh_aliases,
+    list_ssh_public_keys, lookup_public_ip_on_demand, open_ssh_terminal, read_dns_config,
+    read_hosts_file,
+};
+use egui::{Color32, RichText, Ui};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileUtilTab {
+    Compare,
+    Hashes,
+    BatchRename,
+    Archives,
+    FolderSync,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SysUtilTab {
+    Overview,
+    Network,
+    Hosts,
+    Certificates,
+    Ssh,
+}
+
+pub struct UtilitiesState {
+    pub file_tab: FileUtilTab,
+    pub left_path: String,
+    pub right_path: String,
+    pub diff_lines: Option<Vec<DiffLine>>,
+    pub bin_result: Option<BinaryCompareResult>,
+    pub dir_diff: Option<Vec<DirCompareItem>>,
+
+    pub hash_path: String,
+    pub hashes: Option<FileHashes>,
+
+    pub rename_dir: String,
+    pub rename_rule: BatchRenameRule,
+    pub rename_preview: Vec<RenamePreviewItem>,
+
+    pub archive_src: String,
+    pub archive_dst: String,
+    pub seven_z_available: Option<bool>,
+
+    pub sync_src: String,
+    pub sync_dst: String,
+    pub sync_plan: Vec<(PathBuf, &'static str)>,
+
+    pub sys_tab: SysUtilTab,
+    pub sys_summary: Option<SystemSummary>,
+    pub public_ip: Option<String>,
+    pub dns_text: Option<String>,
+    pub tcp_host: String,
+    pub tcp_port: String,
+    pub tcp_result: Option<String>,
+    pub hosts: Vec<HostEntry>,
+    pub new_host_ip: String,
+    pub new_host_name: String,
+    pub hosts_preview: Option<String>,
+    pub cert_path: String,
+    pub cert_output: Option<String>,
+    pub ssh_aliases: Vec<SshHostAlias>,
+    pub ssh_pubkeys: Vec<String>,
+}
+
+impl Default for UtilitiesState {
+    fn default() -> Self {
+        Self {
+            file_tab: FileUtilTab::Compare,
+            left_path: String::new(),
+            right_path: String::new(),
+            diff_lines: None,
+            bin_result: None,
+            dir_diff: None,
+            hash_path: String::new(),
+            hashes: None,
+            rename_dir: String::new(),
+            rename_rule: BatchRenameRule {
+                start_index: 1,
+                ..Default::default()
+            },
+            rename_preview: Vec::new(),
+            archive_src: String::new(),
+            archive_dst: String::new(),
+            seven_z_available: None,
+            sync_src: String::new(),
+            sync_dst: String::new(),
+            sync_plan: Vec::new(),
+            sys_tab: SysUtilTab::Overview,
+            sys_summary: None,
+            public_ip: None,
+            dns_text: None,
+            tcp_host: "localhost".into(),
+            tcp_port: "8080".into(),
+            tcp_result: None,
+            hosts: Vec::new(),
+            new_host_ip: "127.0.0.1".into(),
+            new_host_name: "local.test".into(),
+            hosts_preview: None,
+            cert_path: String::new(),
+            cert_output: None,
+            ssh_aliases: Vec::new(),
+            ssh_pubkeys: Vec::new(),
+        }
+    }
+}
+
+// =========================================================================
+// FILE UTILITIES
+// =========================================================================
+
+pub fn render_file_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
+    segmented_tabs(
+        ui,
+        p,
+        &mut app.utils_state.file_tab,
+        &[
+            (FileUtilTab::Compare, Icon::Layers, "Compare"),
+            (FileUtilTab::Hashes, Icon::Shield, "Hashes"),
+            (FileUtilTab::BatchRename, Icon::Edit, "Batch Rename"),
+            (FileUtilTab::Archives, Icon::Folder, "Archives"),
+            (FileUtilTab::FolderSync, Icon::Refresh, "Folder Sync"),
+        ],
+    );
+    ui.add_space(SPACE_SM);
+
+    match app.utils_state.file_tab {
+        FileUtilTab::Compare => {
+            card(p).show(ui, |ui| {
+                section_header(ui, p, "Compare Files or Directories", None);
+                ui.add_space(SPACE_XS);
+                path_picker_row(ui, p, "Left:", &mut app.utils_state.left_path, false);
+                path_picker_row(ui, p, "Right:", &mut app.utils_state.right_path, false);
+                ui.horizontal_wrapped(|ui| {
+                    if primary_button(ui, p, Some(Icon::Layers), "Text Diff").clicked() {
+                        match diff_text_files(
+                            &PathBuf::from(&app.utils_state.left_path),
+                            &PathBuf::from(&app.utils_state.right_path),
+                        ) {
+                            Ok(lines) => app.utils_state.diff_lines = Some(lines),
+                            Err(e) => app.push_toast(e.to_string(), true),
+                        }
+                    }
+                    if secondary_button(ui, p, Some(Icon::Cpu), "Binary Compare").clicked() {
+                        match compare_binary_files(
+                            &PathBuf::from(&app.utils_state.left_path),
+                            &PathBuf::from(&app.utils_state.right_path),
+                        ) {
+                            Ok(r) => app.utils_state.bin_result = Some(r),
+                            Err(e) => app.push_toast(e.to_string(), true),
+                        }
+                    }
+                    if secondary_button(ui, p, Some(Icon::Folder), "Compare Folders").clicked() {
+                        match compare_directories(
+                            &PathBuf::from(&app.utils_state.left_path),
+                            &PathBuf::from(&app.utils_state.right_path),
+                        ) {
+                            Ok(r) => app.utils_state.dir_diff = Some(r),
+                            Err(e) => app.push_toast(e.to_string(), true),
+                        }
+                    }
+                });
+            });
+            if let Some(ref b) = app.utils_state.bin_result {
+                ui.add_space(SPACE_XS);
+                card(p).show(ui, |ui| {
+                    status_badge(
+                        ui,
+                        if b.identical {
+                            Icon::Check
+                        } else {
+                            Icon::Alert
+                        },
+                        if b.identical {
+                            "Identical"
+                        } else {
+                            "Different"
+                        },
+                        if b.identical { p.ok } else { p.warn },
+                    );
+                    ui.label(format!(
+                        "Left: {} · Right: {} · First diff offset: {:?}",
+                        format_bytes(b.left_size),
+                        format_bytes(b.right_size),
+                        b.first_diff_offset
+                    ));
+                });
+            }
+            if let Some(ref lines) = app.utils_state.diff_lines {
+                ui.add_space(SPACE_XS);
+                card(p).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(360.0)
+                        .show(ui, |ui| {
+                            for l in lines.iter().take(400) {
+                                let (sym, col) = match l.kind {
+                                    DiffKind::Equal => (" ", p.text_secondary),
+                                    DiffKind::Added => ("+", p.ok),
+                                    DiffKind::Removed => ("-", p.err),
+                                };
+                                ui.label(
+                                    RichText::new(format!("{sym} {}", l.text))
+                                        .monospace()
+                                        .size(TEXT_MONO)
+                                        .color(col),
+                                );
+                            }
+                        });
+                });
+            }
+            if let Some(ref dd) = app.utils_state.dir_diff {
+                ui.add_space(SPACE_XS);
+                card(p).show(ui, |ui| {
+                    for it in dd.iter().take(200) {
+                        ui.label(
+                            RichText::new(format!("{:?}: {}", it.status, it.rel_path.display()))
+                                .monospace()
+                                .size(TEXT_CAPTION),
+                        );
+                    }
+                });
+            }
+        }
+        FileUtilTab::Hashes => {
+            card(p).show(ui, |ui| {
+                section_header(
+                    ui,
+                    p,
+                    "File Checksums (SHA-256, SHA-512, MD5 legacy)",
+                    Some("Streamed locally without uploading anything."),
+                );
+                path_picker_row(ui, p, "File:", &mut app.utils_state.hash_path, false);
+                if primary_button(ui, p, Some(Icon::Shield), "Compute Hashes").clicked() {
+                    match hash_file_all(&PathBuf::from(&app.utils_state.hash_path)) {
+                        Ok(h) => app.utils_state.hashes = Some(h),
+                        Err(e) => app.push_toast(e.to_string(), true),
+                    }
+                }
+                if let Some(h) = app.utils_state.hashes.clone() {
+                    ui.add_space(SPACE_SM);
+                    for (lbl, val) in [
+                        ("SHA-256", h.sha256),
+                        ("SHA-512", h.sha512),
+                        ("MD5 (legacy)", h.md5_legacy),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(lbl).strong());
+                            if ui.small_button("Copy").clicked() {
+                                app.copy_with_feedback(ui.ctx(), lbl, val.clone(), "Copied hash.");
+                            }
+                        });
+                        ui.label(RichText::new(val).monospace().size(TEXT_CAPTION));
+                    }
+                }
+            });
+        }
+        FileUtilTab::BatchRename => {
+            card(p).show(ui, |ui| {
+                section_header(
+                    ui,
+                    p,
+                    "Batch Rename with Preview",
+                    Some("Detects collisions before renaming anything."),
+                );
+                path_picker_row(ui, p, "Folder:", &mut app.utils_state.rename_dir, true);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.utils_state.rename_rule.prefix)
+                            .hint_text("Prefix")
+                            .desired_width(100.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.utils_state.rename_rule.suffix)
+                            .hint_text("Suffix")
+                            .desired_width(100.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.utils_state.rename_rule.find)
+                            .hint_text("Find")
+                            .desired_width(100.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.utils_state.rename_rule.replace)
+                            .hint_text("Replace")
+                            .desired_width(100.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.utils_state.rename_rule.new_extension)
+                            .hint_text("New ext")
+                            .desired_width(80.0),
+                    );
+                    ui.checkbox(&mut app.utils_state.rename_rule.sequential, "Numbering");
+                });
+                ui.horizontal(|ui| {
+                    if secondary_button(ui, p, Some(Icon::Search), "Preview Rename").clicked() {
+                        let dir = PathBuf::from(&app.utils_state.rename_dir);
+                        let mut files = Vec::new();
+                        if let Ok(rd) = std::fs::read_dir(&dir) {
+                            for e in rd.flatten() {
+                                if e.path().is_file() {
+                                    files.push(e.path());
+                                }
+                            }
+                        }
+                        files.sort();
+                        app.utils_state.rename_preview =
+                            preview_batch_rename(&files, &app.utils_state.rename_rule);
+                    }
+                    if !app.utils_state.rename_preview.is_empty()
+                        && primary_button(ui, p, Some(Icon::Check), "Apply Rename").clicked()
+                    {
+                        match apply_batch_rename(&app.utils_state.rename_preview, true) {
+                            Ok(n) => {
+                                app.push_toast(format!("Renamed {n} file(s)."), false);
+                                app.utils_state.rename_preview.clear();
+                            }
+                            Err(e) => app.push_toast(e.to_string(), true),
+                        }
+                    }
+                });
+                for it in &app.utils_state.rename_preview {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}  →  {}",
+                                it.original
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy(),
+                                it.new_name
+                            ))
+                            .monospace()
+                            .size(TEXT_CAPTION)
+                            .color(if it.collision {
+                                p.err
+                            } else {
+                                p.text_secondary
+                            }),
+                        );
+                        if it.collision {
+                            status_badge(ui, Icon::Alert, "Collision", p.err);
+                        }
+                    });
+                }
+            });
+        }
+        FileUtilTab::Archives => {
+            if app.utils_state.seven_z_available.is_none() {
+                app.utils_state.seven_z_available = Some(has_7z_cli());
+            }
+            card(p).show(ui, |ui| {
+                section_header(
+                    ui,
+                    p,
+                    "Safe Archive Manager (ZIP, TAR.GZ)",
+                    Some("Zip-Slip & path-traversal protected extraction."),
+                );
+                path_picker_row(ui, p, "Source:", &mut app.utils_state.archive_src, false);
+                path_picker_row(ui, p, "Target:", &mut app.utils_state.archive_dst, false);
+                ui.horizontal_wrapped(|ui| {
+                    if primary_button(ui, p, Some(Icon::Plus), "Create ZIP").clicked() {
+                        match create_zip_archive(
+                            &[PathBuf::from(&app.utils_state.archive_src)],
+                            &PathBuf::from(&app.utils_state.archive_dst),
+                        ) {
+                            Ok(n) => app.push_toast(format!("Packed {n} file(s) into ZIP."), false),
+                            Err(e) => app.push_toast(e.to_string(), true),
+                        }
+                    }
+                    if secondary_button(ui, p, Some(Icon::Folder), "Extract ZIP").clicked() {
+                        match extract_zip_safe(
+                            &PathBuf::from(&app.utils_state.archive_src),
+                            &PathBuf::from(&app.utils_state.archive_dst),
+                        ) {
+                            Ok(n) => app.push_toast(format!("Extracted {n} file(s)."), false),
+                            Err(e) => app.push_toast(e.to_string(), true),
+                        }
+                    }
+                    if secondary_button(ui, p, Some(Icon::Plus), "Create TAR.GZ").clicked() {
+                        match create_tar_gz_archive(
+                            &[PathBuf::from(&app.utils_state.archive_src)],
+                            &PathBuf::from(&app.utils_state.archive_dst),
+                        ) {
+                            Ok(n) => {
+                                app.push_toast(format!("Packed {n} item(s) into tar.gz."), false)
+                            }
+                            Err(e) => app.push_toast(e.to_string(), true),
+                        }
+                    }
+                    if secondary_button(ui, p, Some(Icon::Folder), "Extract TAR.GZ").clicked() {
+                        match extract_tar_gz_safe(
+                            &PathBuf::from(&app.utils_state.archive_src),
+                            &PathBuf::from(&app.utils_state.archive_dst),
+                        ) {
+                            Ok(n) => app.push_toast(format!("Extracted {n} file(s)."), false),
+                            Err(e) => app.push_toast(e.to_string(), true),
+                        }
+                    }
+                });
+                let has_7z = app.utils_state.seven_z_available.unwrap_or(false);
+                ui.label(
+                    RichText::new(if has_7z {
+                        "7z CLI detected on PATH."
+                    } else {
+                        "7z format unavailable (optional `p7zip` / `sevenzip` CLI not installed)."
+                    })
+                    .size(TEXT_CAPTION)
+                    .color(p.text_muted),
+                );
+            });
+        }
+        FileUtilTab::FolderSync => {
+            card(p).show(ui, |ui| {
+                section_header(
+                    ui,
+                    p,
+                    "Non-Destructive Folder Sync",
+                    Some("Dry-run preview first. Copies missing or newer files; never deletes destination files."),
+                );
+                path_picker_row(ui, p, "Source:", &mut app.utils_state.sync_src, true);
+                path_picker_row(ui, p, "Target:", &mut app.utils_state.sync_dst, true);
+                ui.horizontal(|ui| {
+                    if secondary_button(ui, p, Some(Icon::Search), "Preview Sync").clicked() {
+                        match preview_folder_sync(
+                            &PathBuf::from(&app.utils_state.sync_src),
+                            &PathBuf::from(&app.utils_state.sync_dst),
+                        ) {
+                            Ok(plan) => app.utils_state.sync_plan = plan,
+                            Err(e) => app.push_toast(e.to_string(), true),
+                        }
+                    }
+                    if !app.utils_state.sync_plan.is_empty()
+                        && primary_button(ui, p, Some(Icon::Check), "Apply Sync").clicked()
+                    {
+                        match apply_folder_sync(
+                            &PathBuf::from(&app.utils_state.sync_src),
+                            &PathBuf::from(&app.utils_state.sync_dst),
+                            &app.utils_state.sync_plan,
+                            true,
+                        ) {
+                            Ok(n) => {
+                                app.push_toast(format!("Synced {n} file(s)."), false);
+                                app.utils_state.sync_plan.clear();
+                            }
+                            Err(e) => app.push_toast(e.to_string(), true),
+                        }
+                    }
+                });
+                for (rel, act) in app.utils_state.sync_plan.iter().take(100) {
+                    ui.label(
+                        RichText::new(format!("{act}: {}", rel.display()))
+                            .monospace()
+                            .size(TEXT_CAPTION),
+                    );
+                }
+            });
+        }
+    }
+}
+
+// =========================================================================
+// SYSTEM & NETWORK UTILITIES
+// =========================================================================
+
+pub fn render_system_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
+    if app.utils_state.sys_summary.is_none() {
+        app.utils_state.sys_summary = Some(collect_system_summary());
+        app.utils_state.hosts = read_hosts_file();
+        app.utils_state.ssh_aliases = list_ssh_aliases();
+        app.utils_state.ssh_pubkeys = list_ssh_public_keys();
+    }
+
+    segmented_tabs(
+        ui,
+        p,
+        &mut app.utils_state.sys_tab,
+        &[
+            (SysUtilTab::Overview, Icon::Cpu, "System"),
+            (SysUtilTab::Network, Icon::Ports, "Network"),
+            (SysUtilTab::Hosts, Icon::Edit, "Hosts"),
+            (SysUtilTab::Certificates, Icon::Shield, "Certificates"),
+            (SysUtilTab::Ssh, Icon::Command, "SSH"),
+        ],
+    );
+    ui.add_space(SPACE_SM);
+
+    match app.utils_state.sys_tab {
+        SysUtilTab::Overview => {
+            if let Some(sys) = app.utils_state.sys_summary.clone() {
+                card(p).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        section_header(
+                            ui,
+                            p,
+                            &format!("{} {} ({})", sys.os_name, sys.os_version, sys.host_name),
+                            Some(&format!(
+                                "{} CPU cores · uptime {}h {}m",
+                                sys.cpu_count,
+                                sys.uptime_seconds / 3600,
+                                (sys.uptime_seconds % 3600) / 60
+                            )),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if secondary_button(ui, p, Some(Icon::Refresh), "Refresh").clicked() {
+                                app.utils_state.sys_summary = Some(collect_system_summary());
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "Memory: {} / {}  ·  Swap: {} / {}",
+                            format_bytes(sys.used_memory_bytes),
+                            format_bytes(sys.total_memory_bytes),
+                            format_bytes(sys.used_swap_bytes),
+                            format_bytes(sys.total_swap_bytes),
+                        ))
+                        .size(TEXT_BODY),
+                    );
+                    if let Some(ref b) = sys.battery_summary {
+                        ui.label(
+                            RichText::new(format!("Battery: {b}"))
+                                .size(TEXT_META)
+                                .color(p.text_secondary),
+                        );
+                    }
+                });
+                ui.add_space(SPACE_SM);
+                card(p).show(ui, |ui| {
+                    section_header(ui, p, "Disks", None);
+                    for d in &sys.disks {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} ({}) — {} free of {}",
+                                d.mount_point.display(),
+                                d.fs_type,
+                                format_bytes(d.available_bytes),
+                                format_bytes(d.total_bytes),
+                            ))
+                            .monospace()
+                            .size(TEXT_CAPTION),
+                        );
+                    }
+                });
+                ui.add_space(SPACE_SM);
+                card(p).show(ui, |ui| {
+                    section_header(ui, p, "User Login Items (~/Library/LaunchAgents)", None);
+                    for item in &sys.login_items {
+                        ui.label(RichText::new(item).monospace().size(TEXT_CAPTION));
+                    }
+                });
+            }
+        }
+        SysUtilTab::Network => {
+            card(p).show(ui, |ui| {
+                section_header(ui, p, "Local & Optional Public IP", None);
+                let local_ip = app
+                    .utils_state
+                    .sys_summary
+                    .as_ref()
+                    .and_then(|s| s.local_ip.as_deref())
+                    .unwrap_or("unavailable");
+                ui.label(
+                    RichText::new(format!("Local IPv4: {local_ip}"))
+                        .monospace()
+                        .strong(),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if secondary_button(ui, p, Some(Icon::Ports), "Lookup Public IP (on demand)")
+                        .clicked()
+                    {
+                        match lookup_public_ip_on_demand() {
+                            Ok(ip) => app.utils_state.public_ip = Some(ip),
+                            Err(e) => app.push_toast(e.to_string(), true),
+                        }
+                    }
+                    if secondary_button(ui, p, Some(Icon::Refresh), "Flush User DNS Cache")
+                        .clicked()
+                    {
+                        match flush_user_dns_cache() {
+                            Ok(msg) => app.push_toast(msg, false),
+                            Err(e) => app.push_toast(e.to_string(), true),
+                        }
+                    }
+                    if secondary_button(ui, p, Some(Icon::Search), "View DNS Config").clicked() {
+                        app.utils_state.dns_text = Some(read_dns_config());
+                    }
+                });
+                if let Some(ref pip) = app.utils_state.public_ip {
+                    ui.label(
+                        RichText::new(format!("Public IP: {pip}"))
+                            .monospace()
+                            .color(p.info),
+                    );
+                }
+            });
+            ui.add_space(SPACE_SM);
+            card(p).show(ui, |ui| {
+                section_header(ui, p, "TCP Connectivity Check", None);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.utils_state.tcp_host)
+                            .desired_width(180.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.utils_state.tcp_port)
+                            .desired_width(70.0),
+                    );
+                    if primary_button(ui, p, Some(Icon::Check), "Test TCP").clicked()
+                        && let Ok(port) = app.utils_state.tcp_port.trim().parse::<u16>()
+                    {
+                        match check_tcp_connectivity(&app.utils_state.tcp_host, port) {
+                            Ok(ms) => {
+                                app.utils_state.tcp_result = Some(format!("Reachable in {ms} ms"))
+                            }
+                            Err(e) => app.utils_state.tcp_result = Some(format!("Failed: {e}")),
+                        }
+                    }
+                });
+                if let Some(ref res) = app.utils_state.tcp_result {
+                    ui.label(RichText::new(res).monospace().size(TEXT_META));
+                }
+            });
+            if let Some(ref dns) = app.utils_state.dns_text {
+                ui.add_space(SPACE_SM);
+                card(p).show(ui, |ui| {
+                    section_header(ui, p, "DNS Configuration", None);
+                    egui::ScrollArea::vertical()
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(dns).monospace().size(TEXT_CAPTION));
+                        });
+                });
+            }
+        }
+        SysUtilTab::Hosts => {
+            card(p).show(ui, |ui| {
+                section_header(
+                    ui,
+                    p,
+                    "/etc/hosts Viewer & Preview Generator",
+                    Some("DevPanel never runs silent sudo. Preview changes below before applying manually with authorization."),
+                );
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut app.utils_state.new_host_ip).desired_width(120.0));
+                    ui.add(egui::TextEdit::singleline(&mut app.utils_state.new_host_name).desired_width(200.0));
+                    if secondary_button(ui, p, Some(Icon::Plus), "Add to Preview").clicked() {
+                        app.utils_state.hosts.push(HostEntry {
+                            ip: app.utils_state.new_host_ip.trim().to_string(),
+                            hostnames: app.utils_state.new_host_name.trim().to_string(),
+                            comment: Some("DevPanel preview".into()),
+                            enabled: true,
+                        });
+                        app.utils_state.hosts_preview =
+                            Some(format_hosts_preview(&app.utils_state.hosts));
+                    }
+                    if secondary_button(ui, p, Some(Icon::Refresh), "Reload /etc/hosts").clicked() {
+                        app.utils_state.hosts = read_hosts_file();
+                        app.utils_state.hosts_preview = None;
+                    }
+                });
+                for h in &app.utils_state.hosts {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}{}  {}",
+                            if h.enabled { "" } else { "# " },
+                            h.ip,
+                            h.hostnames
+                        ))
+                        .monospace()
+                        .size(TEXT_CAPTION)
+                        .color(if h.enabled { p.text_primary } else { p.text_muted }),
+                    );
+                }
+                if let Some(ref prev) = app.utils_state.hosts_preview {
+                    subtle_panel(p).show(ui, |ui| {
+                        ui.label(RichText::new(prev).monospace().size(TEXT_CAPTION));
+                    });
+                }
+            });
+        }
+        SysUtilTab::Certificates => {
+            card(p).show(ui, |ui| {
+                section_header(
+                    ui,
+                    p,
+                    "X.509 Certificate Inspector",
+                    Some("Reads public metadata only. Private key files are strictly refused."),
+                );
+                path_picker_row(ui, p, "Cert:", &mut app.utils_state.cert_path, false);
+                if primary_button(ui, p, Some(Icon::Shield), "Inspect Certificate").clicked() {
+                    match inspect_certificate_file(&PathBuf::from(&app.utils_state.cert_path)) {
+                        Ok(out) => app.utils_state.cert_output = Some(out),
+                        Err(e) => app.push_toast(e.to_string(), true),
+                    }
+                }
+                if let Some(ref out) = app.utils_state.cert_output {
+                    subtle_panel(p).show(ui, |ui| {
+                        ui.label(RichText::new(out).monospace().size(TEXT_CAPTION));
+                    });
+                }
+            });
+        }
+        SysUtilTab::Ssh => {
+            card(p).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    section_header(
+                        ui,
+                        p,
+                        "SSH Host Aliases & Public Keys",
+                        Some("Reads ~/.ssh/config and *.pub names only — private keys are never read or uploaded."),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if secondary_button(ui, p, Some(Icon::Logs), "Open ~/.ssh in Terminal")
+                            .clicked()
+                            && let Err(e) = open_ssh_terminal()
+                        {
+                            app.push_toast(e.to_string(), true);
+                        }
+                    });
+                });
+                ui.add_space(SPACE_XS);
+                if app.utils_state.ssh_aliases.is_empty() {
+                    ui.label(RichText::new("No explicit host aliases found in ~/.ssh/config.").color(p.text_muted));
+                } else {
+                    for a in &app.utils_state.ssh_aliases {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}  →  {}@{} (port {})",
+                                a.alias,
+                                a.user.as_deref().unwrap_or("default"),
+                                a.hostname.as_deref().unwrap_or(&a.alias),
+                                a.port.as_deref().unwrap_or("22")
+                            ))
+                            .monospace()
+                            .size(TEXT_CAPTION),
+                        );
+                    }
+                }
+                ui.separator();
+                ui.label(RichText::new("Public keys (.pub):").strong().size(TEXT_META));
+                for k in &app.utils_state.ssh_pubkeys {
+                    ui.label(RichText::new(k).monospace().size(TEXT_CAPTION));
+                }
+            });
+        }
+    }
+
+    let _ = (Color32::TRANSPARENT, draw_icon);
+}
+
+fn path_picker_row(ui: &mut Ui, p: &Palette, label: &str, value: &mut String, pick_dir: bool) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(TEXT_META).color(p.text_muted));
+        ui.add(
+            egui::TextEdit::singleline(value)
+                .font(egui::TextStyle::Monospace)
+                .desired_width(340.0),
+        );
+        if secondary_button(ui, p, Some(Icon::Folder), "Browse…").clicked() {
+            let picked = if pick_dir {
+                rfd::FileDialog::new().pick_folder()
+            } else {
+                rfd::FileDialog::new().pick_file()
+            };
+            if let Some(pt) = picked {
+                *value = pt.to_string_lossy().into_owned();
+            }
+        }
+    });
+}

@@ -362,16 +362,47 @@ pub fn render_overview(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                         if secondary_button(ui, p, Some(Icon::Stop), "Stop All").clicked() {
                             let _ = app.engine.send(EngineCommand::StopAll);
                         }
+                        if secondary_button(ui, p, Some(Icon::Search), "Launcher").clicked() {
+                            app.launcher.open = true;
+                            app.launcher.query.clear();
+                            app.launcher.selected_idx = 0;
+                        }
+                        if secondary_button(ui, p, Some(Icon::Folder), "Files").clicked() {
+                            app.active_view = NavView::Files;
+                        }
+                        if secondary_button(ui, p, Some(Icon::Layers), "Workspaces").clicked() {
+                            app.active_view = NavView::Workspaces;
+                        }
+                        if secondary_button(ui, p, Some(Icon::Cpu), "Processes").clicked() {
+                            app.active_view = NavView::Processes;
+                            app.monitor_state.refresh_processes();
+                        }
+                        if secondary_button(ui, p, Some(Icon::Overview), "Storage").clicked() {
+                            app.active_view = NavView::Storage;
+                        }
                         if secondary_button(ui, p, Some(Icon::Heart), "Health Doctor").clicked() {
                             app.active_view = NavView::Activity;
                             app.activity_tab = crate::app::ActivityTab::HealthDoctor;
                             let _ = app.engine.send(EngineCommand::RunDoctor);
                         }
-                        if secondary_button(ui, p, Some(Icon::Search), "Discover").clicked() {
-                            app.active_view = NavView::Projects;
-                            app.projects_tab = ProjectsTab::Discover;
-                        }
                     });
+                    if !snap.config.favorite_dirs.is_empty() {
+                        ui.add_space(SPACE_XS);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("Favorites:")
+                                    .size(TEXT_CAPTION)
+                                    .color(p.text_muted),
+                            );
+                            for fav in snap.config.favorite_dirs.iter().take(5) {
+                                let name = fav.file_name().unwrap_or_default().to_string_lossy();
+                                if ui.small_button(format!("★ {name}")).clicked() {
+                                    app.explorer.navigate_to(fav.clone());
+                                    app.active_view = NavView::Files;
+                                }
+                            }
+                        });
+                    }
                 });
                 ui.add_space(SPACE_MD);
                 card(p).show(ui, |ui| {
@@ -616,6 +647,13 @@ fn render_projects_workspace(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                     let _ = app.engine.send(EngineCommand::StartAllProject {
                         project_id: project.id.clone(),
                     });
+                }
+                if icon_button(ui, p, Icon::Logs, "Open Terminal here", None).clicked() {
+                    let _ = devpanel_core::macos_native::open_in_terminal(&project.root_path);
+                }
+                if icon_button(ui, p, Icon::Folder, "Browse in File Explorer", None).clicked() {
+                    app.explorer.navigate_to(project.root_path.clone());
+                    app.active_view = NavView::Files;
                 }
                 if icon_button(ui, p, Icon::ExternalLink, "Open folder in Finder", None).clicked() {
                     let _ = open::that(&project.root_path);

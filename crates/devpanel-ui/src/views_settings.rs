@@ -197,6 +197,8 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
     let sections = [
         (SettingsSection::General, Icon::Settings, "General"),
         (SettingsSection::Appearance, Icon::Sparkle, "Appearance"),
+        (SettingsSection::Shortcuts, Icon::Command, "Shortcuts"),
+        (SettingsSection::Permissions, Icon::Shield, "Permissions"),
         (SettingsSection::Environment, Icon::Folder, "Environment"),
         (SettingsSection::Runtimes, Icon::Cpu, "Runtime Versions"),
         (SettingsSection::Notifications, Icon::Info, "Notifications"),
@@ -341,6 +343,89 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                                 }
                             },
                         );
+                    });
+                }
+                SettingsSection::Shortcuts => {
+                    card(p).show(ui, |ui| {
+                        section_header(
+                            ui,
+                            p,
+                            "Global & In-App Shortcuts",
+                            Some("Global shortcuts use macOS Carbon hotkeys so they work without Accessibility permission. Restart DevPanel after changing global bindings."),
+                        );
+                        ui.add_space(SPACE_SM);
+                        form_row(
+                            ui,
+                            p,
+                            "Enable global hotkeys",
+                            "Listens for Quick Launcher (Alt+Space) and Clipboard Manager (Alt+Shift+Space) in background.",
+                            |ui| {
+                                changed |= ui
+                                    .checkbox(&mut cfg.shortcuts.global_hotkeys_enabled, "")
+                                    .changed();
+                            },
+                        );
+                        ui.separator();
+                        for act in devpanel_core::shortcuts::ShortcutAction::ALL {
+                            let val = cfg
+                                .shortcuts
+                                .bindings
+                                .entry(act)
+                                .or_insert_with(|| act.default_binding().to_string());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(act.display_name()).strong());
+                                changed |= ui
+                                    .add(egui::TextEdit::singleline(val).desired_width(170.0))
+                                    .changed();
+                            });
+                        }
+                        for w in cfg.shortcuts.detect_conflicts() {
+                            ui.label(RichText::new(format!("⚠ {w}")).size(TEXT_META).color(p.warn));
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("Shortcut Reference").strong().size(TEXT_META));
+                        for (cat, keys, desc) in devpanel_core::shortcuts::shortcut_reference() {
+                            ui.horizontal(|ui| {
+                                status_badge(ui, Icon::Command, keys, p.accent);
+                                ui.label(RichText::new(format!("{cat}: {desc}")).size(TEXT_CAPTION).color(p.text_secondary));
+                            });
+                        }
+                    });
+                }
+                SettingsSection::Permissions => {
+                    card(p).show(ui, |ui| {
+                        section_header(
+                            ui,
+                            p,
+                            "macOS Permissions & Privacy",
+                            Some("DevPanel never bypasses TCC. Optional permissions can be opened directly in System Settings."),
+                        );
+                        ui.add_space(SPACE_SM);
+                        for perm in devpanel_core::permissions::inspect_macos_permissions() {
+                            subtle_panel(p).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(&perm.name).strong());
+                                            let col = match perm.state {
+                                                devpanel_core::permissions::PermissionState::Granted => p.ok,
+                                                devpanel_core::permissions::PermissionState::NotGranted => p.warn,
+                                                _ => p.info,
+                                            };
+                                            status_badge(ui, Icon::Shield, perm.state.label(), col);
+                                        });
+                                        ui.label(RichText::new(&perm.required_for).size(TEXT_META).color(p.text_secondary));
+                                        ui.label(RichText::new(&perm.notes).size(TEXT_CAPTION).color(p.text_muted));
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if secondary_button(ui, p, Some(Icon::ExternalLink), "Open Settings").clicked() {
+                                            let _ = devpanel_core::macos_native::open_url(&perm.settings_url);
+                                        }
+                                    });
+                                });
+                            });
+                            ui.add_space(SPACE_XS);
+                        }
                     });
                 }
                 SettingsSection::Environment => {

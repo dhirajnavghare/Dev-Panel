@@ -25,6 +25,7 @@ thiserror.workspace = true
 tracing.workspace = true
 regex.workspace = true
 sha2.workspace = true
+md-5.workspace = true
 hex.workspace = true
 rand.workspace = true
 subtle.workspace = true
@@ -33,10 +34,18 @@ directories.workspace = true
 vte.workspace = true
 qrcode.workspace = true
 local-ip-address.workspace = true
+walkdir.workspace = true
+flate2.workspace = true
+tar.workspace = true
+zip.workspace = true
 libc.workspace = true
 nix.workspace = true
 libproc.workspace = true
 sysinfo.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3", features = ["NSFileManager", "NSURL", "NSString", "NSError"] }
+objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSRunningApplication"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -2,11 +2,20 @@ use crate::design_system::{
     Icon, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_CAPTION, TEXT_META, TEXT_SECTION,
     TEXT_TITLE, draw_icon, icon_button, kbd_chip, nav_item, secondary_button,
 };
+use crate::hotkeys::{ClipboardWatcher, GlobalHotkeyBridge};
 use crate::modals;
 use crate::onboarding;
 use crate::theme::{Palette, apply_theme, install_macos_fonts, spans_to_layout_job};
 use crate::tray::{TrayAction, TrayController};
-use crate::{views_overview, views_services, views_settings};
+use crate::views_files::FileExplorerState;
+use crate::views_monitor::MonitorState;
+use crate::views_productivity::{AppsState, ClipboardUiState, LauncherState, WorkspacesState};
+use crate::views_utilities::UtilitiesState;
+use crate::{
+    views_files, views_monitor, views_overview, views_productivity, views_services, views_settings,
+    views_utilities,
+};
+use devpanel_core::clipboard::{ClipboardSettings, ClipboardStore};
 use devpanel_core::history::{DiscoveredProject, HistoryScanReport};
 use devpanel_core::lan::{LanActivationPlan, QrMatrix};
 use devpanel_core::models::{
@@ -16,6 +25,7 @@ use devpanel_core::models::{
 };
 use devpanel_core::process::LogQuery;
 use devpanel_core::runtime::{EngineCommand, EngineEvent, EngineHandle, EngineSnapshot};
+use devpanel_core::shortcuts::ShortcutAction;
 use devpanel_core::system::{PortAvailability, PortListener};
 use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke};
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,13 +33,22 @@ use std::path::PathBuf;
 use std::time::Instant;
 use tokio::sync::mpsc::Receiver;
 
-/// Streamlined 6-item primary navigation matching macOS HIG simplicity.
+/// Unified navigation covering all core DevPanel modules and productivity tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavView {
     Overview,
+    Files,
     Projects,
     Services,
+    Workspaces,
+    Processes,
     Ports,
+    Apps,
+    Clipboard,
+    Environment,
+    Storage,
+    FileUtils,
+    SystemUtils,
     Activity,
     Settings,
 }
@@ -57,6 +76,8 @@ pub enum ActivityTab {
 pub enum SettingsSection {
     General,
     Appearance,
+    Shortcuts,
+    Permissions,
     Environment,
     Runtimes,
     Notifications,
@@ -255,6 +276,20 @@ pub struct DevPanelApp {
     // Notifications & Theme
     pub toasts: Vec<ToastItem>,
     pub applied_dark: Option<bool>,
+
+    // Unified Control Center modules
+    pub explorer: FileExplorerState,
+    pub apps_state: AppsState,
+    pub workspaces_state: WorkspacesState,
+    pub launcher: LauncherState,
+    pub clipboard_ui: ClipboardUiState,
+    pub clipboard_store: ClipboardStore,
+    pub clipboard_watcher: ClipboardWatcher,
+    pub monitor_state: MonitorState,
+    pub utils_state: UtilitiesState,
+    hotkey_bridge: Option<GlobalHotkeyBridge>,
+    hotkeys_initialized: bool,
+    clipboard_loaded: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,6 +383,18 @@ impl DevPanelApp {
             new_profile_services: BTreeSet::new(),
             toasts: Vec::new(),
             applied_dark: Some(true),
+            explorer: FileExplorerState::default(),
+            apps_state: AppsState::default(),
+            workspaces_state: WorkspacesState::default(),
+            launcher: LauncherState::default(),
+            clipboard_ui: ClipboardUiState::default(),
+            clipboard_store: ClipboardStore::new(ClipboardSettings::default()),
+            clipboard_watcher: ClipboardWatcher::new(),
+            monitor_state: MonitorState::default(),
+            utils_state: UtilitiesState::default(),
+            hotkey_bridge: None,
+            hotkeys_initialized: false,
+            clipboard_loaded: false,
         }
     }
 
@@ -542,6 +589,20 @@ impl DevPanelApp {
         ctx.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
             let shift = i.modifiers.shift;
+            if cmd && shift && i.key_pressed(egui::Key::E) {
+                self.active_view = NavView::Files;
+            }
+            if cmd && shift && i.key_pressed(egui::Key::P) {
+                self.active_view = NavView::Processes;
+                self.monitor_state.refresh_processes();
+            }
+            if cmd && shift && i.key_pressed(egui::Key::L) {
+                self.active_view = NavView::Ports;
+                let _ = self.engine.send(EngineCommand::RefreshPorts);
+            }
+            if cmd && shift && i.key_pressed(egui::Key::D) {
+                self.active_view = NavView::Overview;
+            }
             if cmd && i.key_pressed(egui::Key::K) {
                 self.cmd_palette_open = !self.cmd_palette_open;
                 self.cmd_palette_query.clear();
@@ -749,6 +810,58 @@ impl eframe::App for DevPanelApp {
         self.handle_shortcuts(&ctx);
         self.poll_logs_if_needed();
 
+        // Initialize global hotkeys & clipboard opt-in load once snapshot arrives.
+        if !self.hotkeys_initialized
+            && let Some(ref snap) = self.snap
+        {
+            self.hotkey_bridge = GlobalHotkeyBridge::init(&snap.config.shortcuts, ctx.clone());
+            self.hotkeys_initialized = true;
+            let warnings = self
+                .hotkey_bridge
+                .as_ref()
+                .map(|br| br.registered_warnings.clone())
+                .unwrap_or_default();
+            for w in warnings {
+                self.push_toast(w, true);
+            }
+        }
+        if !self.clipboard_loaded
+            && let Some(ref snap) = self.snap
+        {
+            self.clipboard_store.settings = snap.config.clipboard.clone();
+            self.clipboard_store
+                .load_if_opted_in(&snap.paths.clipboard_file);
+            self.clipboard_loaded = true;
+        }
+        if let Some(ref br) = self.hotkey_bridge {
+            for act in br.poll() {
+                self.window_visible = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                match act {
+                    ShortcutAction::QuickLauncher => {
+                        self.launcher.open = true;
+                        self.launcher.query.clear();
+                        self.launcher.selected_idx = 0;
+                    }
+                    ShortcutAction::ClipboardManager => {
+                        self.active_view = NavView::Clipboard;
+                    }
+                    ShortcutAction::FileExplorer => self.active_view = NavView::Files,
+                    ShortcutAction::ProcessManager => self.active_view = NavView::Processes,
+                    ShortcutAction::PortManager => self.active_view = NavView::Ports,
+                    ShortcutAction::Dashboard => self.active_view = NavView::Overview,
+                }
+            }
+        }
+        if self.clipboard_watcher.poll_into(&mut self.clipboard_store)
+            && let Some(ref snap) = self.snap
+        {
+            let _ = self
+                .clipboard_store
+                .save_if_opted_in(&snap.paths.clipboard_file);
+        }
+
         // Sync live macOS appearance when ThemeMode::System is active.
         let system_dark = ctx.input(|i| !matches!(i.raw.system_theme, Some(egui::Theme::Light)));
         let mode = self
@@ -790,7 +903,7 @@ impl eframe::App for DevPanelApp {
                     .stroke(Stroke::new(1.0, p.border))
                     .inner_margin(Margin::symmetric(12, 14)),
             )
-            .show_inside(ui, |ui| self.render_sidebar(ui, &p));
+            .show(ui, |ui| self.render_sidebar(ui, &p));
 
         // --- Bottom Output Drawer ---
         if self.drawer_open {
@@ -804,7 +917,7 @@ impl eframe::App for DevPanelApp {
                         .stroke(Stroke::new(1.0, p.border))
                         .inner_margin(Margin::same(10)),
                 )
-                .show_inside(ui, |ui| self.render_drawer(ui, &p));
+                .show(ui, |ui| self.render_drawer(ui, &p));
         }
 
         // --- Top Toolbar ---
@@ -816,7 +929,7 @@ impl eframe::App for DevPanelApp {
                     .stroke(Stroke::new(1.0, p.border))
                     .inner_margin(Margin::symmetric(20, 10)),
             )
-            .show_inside(ui, |ui| self.render_topbar(ui, &p));
+            .show(ui, |ui| self.render_topbar(ui, &p));
 
         // --- Central Workspace ---
         egui::CentralPanel::default()
@@ -825,19 +938,31 @@ impl eframe::App for DevPanelApp {
                     .fill(p.bg_canvas)
                     .inner_margin(Margin::symmetric(24, 20)),
             )
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.active_view {
                         NavView::Overview => views_overview::render_overview(self, ui, &p),
+                        NavView::Files => views_files::render_file_explorer(self, ui, &p),
                         NavView::Projects => views_overview::render_projects(self, ui, &p),
                         NavView::Services => views_services::render_services(self, ui, &p),
+                        NavView::Workspaces => views_productivity::render_workspaces(self, ui, &p),
+                        NavView::Processes => views_monitor::render_processes(self, ui, &p),
                         NavView::Ports => views_services::render_ports(self, ui, &p),
+                        NavView::Apps => views_productivity::render_apps_manager(self, ui, &p),
+                        NavView::Clipboard => {
+                            views_productivity::render_clipboard_manager(self, ui, &p)
+                        }
+                        NavView::Environment => views_monitor::render_environment(self, ui, &p),
+                        NavView::Storage => views_monitor::render_storage(self, ui, &p),
+                        NavView::FileUtils => views_utilities::render_file_utils(self, ui, &p),
+                        NavView::SystemUtils => views_utilities::render_system_utils(self, ui, &p),
                         NavView::Activity => views_settings::render_activity(self, ui, &p),
                         NavView::Settings => views_settings::render_settings(self, ui, &p),
                     });
             });
 
+        views_productivity::render_quick_launcher(self, &ctx, &p);
         modals::render_all_modals(self, &ctx, &p);
         onboarding::render_onboarding_wizard(self, &ctx, &p);
         self.render_toasts(&ctx, &p);
@@ -1008,6 +1133,166 @@ impl DevPanelApp {
         {
             self.active_view = NavView::Activity;
         }
+        ui.add_space(SPACE_SM);
+        ui.label(
+            RichText::new("PRODUCTIVITY")
+                .size(TEXT_CAPTION)
+                .strong()
+                .color(p.text_muted),
+        );
+        if nav_item(
+            ui,
+            p,
+            Icon::Search,
+            "Quick Launcher",
+            self.launcher.open,
+            Some("⌥␣"),
+            Some(p.accent),
+        )
+        .on_hover_text("Global fuzzy launcher (Option+Space)")
+        .clicked()
+        {
+            self.launcher.open = true;
+            self.launcher.query.clear();
+            self.launcher.selected_idx = 0;
+        }
+        if nav_item(
+            ui,
+            p,
+            Icon::Folder,
+            "Files",
+            self.active_view == NavView::Files,
+            None,
+            None,
+        )
+        .on_hover_text("Windows Explorer-style file manager (Cmd+Shift+E)")
+        .clicked()
+        {
+            self.active_view = NavView::Files;
+        }
+        if nav_item(
+            ui,
+            p,
+            Icon::Layers,
+            "Workspaces",
+            self.active_view == NavView::Workspaces,
+            None,
+            None,
+        )
+        .on_hover_text("Launch coordinated apps, projects, and URLs")
+        .clicked()
+        {
+            self.active_view = NavView::Workspaces;
+        }
+        let clip_badge = (!self.clipboard_store.items.is_empty())
+            .then(|| self.clipboard_store.items.len().to_string());
+        if nav_item(
+            ui,
+            p,
+            Icon::Copy,
+            "Clipboard",
+            self.active_view == NavView::Clipboard,
+            clip_badge.as_deref(),
+            Some(p.text_muted),
+        )
+        .on_hover_text("Clipboard history & snippets (Option+Shift+Space)")
+        .clicked()
+        {
+            self.active_view = NavView::Clipboard;
+        }
+        if nav_item(
+            ui,
+            p,
+            Icon::Sparkle,
+            "Apps",
+            self.active_view == NavView::Apps,
+            None,
+            None,
+        )
+        .on_hover_text("Installed apps & safe Trash uninstaller")
+        .clicked()
+        {
+            self.active_view = NavView::Apps;
+        }
+
+        ui.add_space(SPACE_SM);
+        ui.label(
+            RichText::new("SYSTEM & TOOLS")
+                .size(TEXT_CAPTION)
+                .strong()
+                .color(p.text_muted),
+        );
+        if nav_item(
+            ui,
+            p,
+            Icon::Cpu,
+            "Processes",
+            self.active_view == NavView::Processes,
+            None,
+            None,
+        )
+        .on_hover_text("Activity Monitor-style process manager (Cmd+Shift+P)")
+        .clicked()
+        {
+            self.active_view = NavView::Processes;
+            self.monitor_state.refresh_processes();
+        }
+        if nav_item(
+            ui,
+            p,
+            Icon::Wrench,
+            "Environment",
+            self.active_view == NavView::Environment,
+            None,
+            None,
+        )
+        .on_hover_text("Java, Node, PHP, Rust toolchains & PATH")
+        .clicked()
+        {
+            self.active_view = NavView::Environment;
+        }
+        if nav_item(
+            ui,
+            p,
+            Icon::Overview,
+            "Storage",
+            self.active_view == NavView::Storage,
+            None,
+            None,
+        )
+        .on_hover_text("Disk analyzer, treemap, duplicates & dev caches")
+        .clicked()
+        {
+            self.active_view = NavView::Storage;
+        }
+        if nav_item(
+            ui,
+            p,
+            Icon::Edit,
+            "File Utilities",
+            self.active_view == NavView::FileUtils,
+            None,
+            None,
+        )
+        .on_hover_text("Diff, hashes, batch rename, ZIP/TAR, folder sync")
+        .clicked()
+        {
+            self.active_view = NavView::FileUtils;
+        }
+        if nav_item(
+            ui,
+            p,
+            Icon::Shield,
+            "System Utilities",
+            self.active_view == NavView::SystemUtils,
+            None,
+            None,
+        )
+        .on_hover_text("Network, DNS, hosts, certificates, SSH, disks")
+        .clicked()
+        {
+            self.active_view = NavView::SystemUtils;
+        }
         if nav_item(
             ui,
             p,
@@ -1017,7 +1302,7 @@ impl DevPanelApp {
             None,
             None,
         )
-        .on_hover_text("Preferences, runtimes, security & MCP (Cmd+6 / Cmd+,)")
+        .on_hover_text("Preferences, shortcuts, permissions, runtimes & MCP (Cmd+6 / Cmd+,)")
         .clicked()
         {
             self.active_view = NavView::Settings;
@@ -1095,9 +1380,18 @@ impl DevPanelApp {
         ui.horizontal_centered(|ui| {
             let title = match self.active_view {
                 NavView::Overview => "Overview",
+                NavView::Files => "File Explorer",
                 NavView::Projects => "Projects",
                 NavView::Services => "Services",
+                NavView::Workspaces => "Workspaces",
+                NavView::Processes => "Processes",
                 NavView::Ports => "Ports",
+                NavView::Apps => "Applications",
+                NavView::Clipboard => "Clipboard Manager",
+                NavView::Environment => "Dev Environment",
+                NavView::Storage => "Storage Analyzer",
+                NavView::FileUtils => "File Utilities",
+                NavView::SystemUtils => "System Utilities",
                 NavView::Activity => "Activity",
                 NavView::Settings => "Settings",
             };
