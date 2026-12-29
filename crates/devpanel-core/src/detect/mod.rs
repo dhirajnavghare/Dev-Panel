@@ -1,0 +1,1106 @@
+use crate::models::{
+    ApprovalRecord, CommandSource, CustomAction, CustomDetectorDef, Project, ServiceConfig,
+    ServiceLanConfig, StackKind,
+};
+use crate::security::approval::service_fingerprint;
+use crate::security::env_file::discover_env_files;
+use crate::security::path_safety::resolve_within_root;
+use chrono::Utc;
+use regex::Regex;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+/// Result of inspecting a local folder for supported stacks, services, and actions.
+#[derive(Debug, Clone)]
+pub struct DetectionReport {
+    pub project_name: String,
+    pub root_path: PathBuf,
+    pub stacks: Vec<StackKind>,
+    pub services: Vec<ServiceConfig>,
+    pub actions: Vec<CustomAction>,
+    pub env_files: Vec<PathBuf>,
+    pub warnings: Vec<String>,
+}
+
+/// Inspects a project directory and builds candidate services and actions.
+///
+/// SECURITY: All repository-derived commands have `approval.approved = false`
+/// and `source = CommandSource::RepoDetected` (or `CustomDetector`). They cannot
+/// be executed until the user explicitly reviews and approves them.
+pub fn detect_project(
+    root_path: &Path,
+    project_id: &str,
+    custom_detectors: &[CustomDetectorDef],
+    global_actions: &[CustomAction],
+) -> DetectionReport {
+    let canonical = root_path
+        .canonicalize()
+        .unwrap_or_else(|_| root_path.to_owned());
+    let project_name = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("project")
+        .to_string();
+
+    let mut stacks = Vec::new();
+    let mut services = Vec::new();
+    let mut actions = Vec::new();
+    let mut warnings = Vec::new();
+
+    detect_java_maven(
+        &canonical,
+        project_id,
+        &mut stacks,
+        &mut services,
+        &mut actions,
+    );
+    detect_java_gradle(
+        &canonical,
+        project_id,
+        &mut stacks,
+        &mut services,
+        &mut actions,
+    );
+    detect_node_workspace(
+        &canonical,
+        project_id,
+        &mut stacks,
+        &mut services,
+        &mut actions,
+    );
+    detect_php(
+        &canonical,
+        project_id,
+        &mut stacks,
+        &mut services,
+        &mut actions,
+    );
+    detect_rust(
+        &canonical,
+        project_id,
+        &mut stacks,
+        &mut services,
+        &mut actions,
+    );
+    detect_docker_compose(
+        &canonical,
+        project_id,
+        &mut stacks,
+        &mut services,
+        &mut actions,
+        &mut warnings,
+    );
+    detect_custom_toml(
+        &canonical,
+        project_id,
+        custom_detectors,
+        &mut stacks,
+        &mut services,
+    );
+
+    // Attach matching global TOML actions (copied unapproved if flagged untrusted).
+    for act in global_actions {
+        if act.stack_filter.is_empty() || act.stack_filter.iter().any(|s| stacks.contains(s)) {
+            actions.push(act.clone());
+        }
+    }
+
+    dedup_stacks(&mut stacks);
+    let env_files = discover_env_files(&canonical);
+
+    DetectionReport {
+        project_name,
+        root_path: canonical,
+        stacks,
+        services,
+        actions,
+        env_files,
+        warnings,
+    }
+}
+
+/// Converts a detection report into a `Project` record ready for review/onboarding.
+pub fn build_project_from_report(report: DetectionReport, project_id: String) -> Project {
+    let now = Utc::now();
+    let mut services = report.services;
+    for svc in &mut services {
+        svc.project_id = project_id.clone();
+    }
+    Project {
+        id: project_id,
+        name: report.project_name,
+        root_path: report.root_path,
+        group_id: None,
+        detected_stacks: report.stacks,
+        services,
+        custom_actions: report.actions,
+        env_files: report.env_files,
+        runtime: Default::default(),
+        notes: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+/// Quickly checks whether a directory contains known project marker files.
+pub fn has_project_markers(dir: &Path) -> bool {
+    const MARKERS: &[&str] = &[
+        "package.json",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "Cargo.toml",
+        "composer.json",
+        "artisan",
+        "compose.yml",
+        "compose.yaml",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "pnpm-workspace.yaml",
+        "turbo.json",
+    ];
+    MARKERS.iter().any(|m| dir.join(m).is_file())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unapproved_service(
+    project_id: &str,
+    name: String,
+    stack: StackKind,
+    command: &str,
+    args: Vec<String>,
+    use_shell: bool,
+    cwd: PathBuf,
+    port: Option<u16>,
+    source: CommandSource,
+    note: &str,
+) -> ServiceConfig {
+    let mut svc = ServiceConfig {
+        id: format!("svc-{}", Uuid::new_v4().simple()),
+        project_id: project_id.to_string(),
+        name,
+        stack: Some(stack),
+        command: command.to_string(),
+        args,
+        use_shell,
+        cwd,
+        port,
+        url: port.map(|p| format!("http://127.0.0.1:{p}")),
+        env: BTreeMap::new(),
+        env_file: None,
+        depends_on: Vec::new(),
+        readiness_probe: None,
+        restart_policy: None,
+        lan_config: ServiceLanConfig::default(),
+        source,
+        approval: ApprovalRecord {
+            approved: false,
+            approved_fingerprint: None,
+            approved_at: None,
+            source_note: Some(note.to_string()),
+        },
+        auto_open_browser: false,
+        color_hint: None,
+    };
+    // Ensure fingerprint helper works cleanly if caller inspects immediately.
+    let _ = service_fingerprint(&svc);
+    svc.approval.source_note = Some(note.to_string());
+    svc
+}
+
+fn repo_action(
+    name: &str,
+    description: &str,
+    command: &str,
+    args: &[&str],
+    stack: StackKind,
+    cwd: Option<PathBuf>,
+    dangerous: bool,
+) -> CustomAction {
+    CustomAction {
+        id: format!("act-{}", Uuid::new_v4().simple()),
+        name: name.to_string(),
+        description: Some(description.to_string()),
+        command: command.to_string(),
+        args: args.iter().map(|s| (*s).to_string()).collect(),
+        use_shell: false,
+        cwd,
+        stack_filter: vec![stack],
+        env: BTreeMap::new(),
+        dangerous,
+        source: CommandSource::RepoDetected,
+        approval: ApprovalRecord {
+            approved: false,
+            approved_fingerprint: None,
+            approved_at: None,
+            source_note: Some("Detected from repository stack preset".to_string()),
+        },
+    }
+}
+
+fn detect_java_maven(
+    root: &Path,
+    project_id: &str,
+    stacks: &mut Vec<StackKind>,
+    services: &mut Vec<ServiceConfig>,
+    actions: &mut Vec<CustomAction>,
+) {
+    let pom_path = root.join("pom.xml");
+    if !pom_path.is_file() {
+        return;
+    }
+    let content = fs::read_to_string(&pom_path).unwrap_or_default();
+    let has_mvnw = root.join("mvnw").is_file();
+    let mvn_bin = if has_mvnw { "./mvnw" } else { "mvn" };
+    let is_spring = content.contains("spring-boot");
+    let modules = parse_maven_modules(&content);
+
+    stacks.push(StackKind::JavaMaven);
+    if is_spring {
+        stacks.push(StackKind::SpringBoot);
+    }
+
+    if !modules.is_empty() {
+        for module in modules {
+            let mod_dir = root.join(&module);
+            let mod_pom = mod_dir.join("pom.xml");
+            if !mod_pom.is_file() {
+                continue;
+            }
+            let mod_content = fs::read_to_string(&mod_pom).unwrap_or_default();
+            let mod_spring = mod_content.contains("spring-boot")
+                || mod_content.contains("spring-boot-maven-plugin");
+            if mod_spring {
+                stacks.push(StackKind::SpringBoot);
+                let port = detect_spring_port(&mod_dir).unwrap_or(8080);
+                services.push(unapproved_service(
+                    project_id,
+                    format!("Spring Boot ({module})"),
+                    StackKind::SpringBoot,
+                    mvn_bin,
+                    vec!["-pl".into(), module.clone(), "spring-boot:run".into()],
+                    false,
+                    root.to_owned(),
+                    Some(port),
+                    CommandSource::RepoDetected,
+                    "Detected from Maven multi-module pom.xml",
+                ));
+            }
+        }
+    } else if is_spring {
+        let port = detect_spring_port(root).unwrap_or(8080);
+        services.push(unapproved_service(
+            project_id,
+            "Spring Boot".to_string(),
+            StackKind::SpringBoot,
+            mvn_bin,
+            vec!["spring-boot:run".into()],
+            false,
+            root.to_owned(),
+            Some(port),
+            CommandSource::RepoDetected,
+            "Detected from pom.xml with spring-boot",
+        ));
+    } else {
+        services.push(unapproved_service(
+            project_id,
+            "Maven Build & Run".to_string(),
+            StackKind::JavaMaven,
+            mvn_bin,
+            vec!["compile".into(), "exec:java".into()],
+            false,
+            root.to_owned(),
+            None,
+            CommandSource::RepoDetected,
+            "Detected from pom.xml",
+        ));
+    }
+
+    actions.push(repo_action(
+        "Maven Test",
+        "Run unit and integration tests with Maven",
+        mvn_bin,
+        &["test"],
+        StackKind::JavaMaven,
+        Some(root.to_owned()),
+        false,
+    ));
+    actions.push(repo_action(
+        "Maven Package (skip tests)",
+        "Package JAR artifact without running tests",
+        mvn_bin,
+        &["package", "-DskipTests"],
+        StackKind::JavaMaven,
+        Some(root.to_owned()),
+        false,
+    ));
+}
+
+fn parse_maven_modules(xml: &str) -> Vec<String> {
+    let re = Regex::new(r"(?s)<module>\s*([^<]+?)\s*</module>").unwrap();
+    re.captures_iter(xml)
+        .filter_map(|c| c.get(1).map(|m| m.as_str().trim().to_string()))
+        .filter(|m| !m.is_empty() && !m.contains(".."))
+        .collect()
+}
+
+fn detect_spring_port(dir: &Path) -> Option<u16> {
+    let candidates = [
+        dir.join("src/main/resources/application.properties"),
+        dir.join("src/main/resources/application.yml"),
+        dir.join("src/main/resources/application.yaml"),
+    ];
+    let re_props = Regex::new(r"(?m)^\s*server\.port\s*[:=]\s*(\d{2,5})").unwrap();
+    let re_yaml = Regex::new(r"(?m)^\s*port\s*:\s*(\d{2,5})").unwrap();
+    for path in candidates {
+        if let Ok(text) = fs::read_to_string(&path) {
+            if let Some(c) = re_props.captures(&text)
+                && let Ok(p) = c[1].parse::<u16>()
+            {
+                return Some(p);
+            }
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.starts_with('y'))
+                && let Some(c) = re_yaml.captures(&text)
+                && let Ok(p) = c[1].parse::<u16>()
+            {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn detect_java_gradle(
+    root: &Path,
+    project_id: &str,
+    stacks: &mut Vec<StackKind>,
+    services: &mut Vec<ServiceConfig>,
+    actions: &mut Vec<CustomAction>,
+) {
+    let build = root.join("build.gradle");
+    let build_kts = root.join("build.gradle.kts");
+    let settings = root.join("settings.gradle");
+    let settings_kts = root.join("settings.gradle.kts");
+    if !build.is_file() && !build_kts.is_file() && !settings.is_file() && !settings_kts.is_file() {
+        return;
+    }
+
+    let gradlew = root.join("gradlew").is_file();
+    let gradle_bin = if gradlew { "./gradlew" } else { "gradle" };
+    let build_text = fs::read_to_string(&build)
+        .or_else(|_| fs::read_to_string(&build_kts))
+        .unwrap_or_default();
+    let settings_text = fs::read_to_string(&settings)
+        .or_else(|_| fs::read_to_string(&settings_kts))
+        .unwrap_or_default();
+
+    stacks.push(StackKind::JavaGradle);
+    let is_spring = build_text.contains("org.springframework.boot");
+    if is_spring {
+        stacks.push(StackKind::SpringBoot);
+    }
+
+    let subprojects = parse_gradle_includes(&settings_text);
+    if !subprojects.is_empty() {
+        let mut found_sub = false;
+        for sub in subprojects {
+            let rel = sub.replace(':', "/");
+            let sub_dir = root.join(&rel);
+            let sub_build = fs::read_to_string(sub_dir.join("build.gradle"))
+                .or_else(|_| fs::read_to_string(sub_dir.join("build.gradle.kts")))
+                .unwrap_or_default();
+            if sub_build.contains("org.springframework.boot") {
+                found_sub = true;
+                stacks.push(StackKind::SpringBoot);
+                let port = detect_spring_port(&sub_dir).unwrap_or(8080);
+                services.push(unapproved_service(
+                    project_id,
+                    format!("Spring Boot ({sub})"),
+                    StackKind::SpringBoot,
+                    gradle_bin,
+                    vec![format!(":{sub}:bootRun")],
+                    false,
+                    root.to_owned(),
+                    Some(port),
+                    CommandSource::RepoDetected,
+                    "Detected from Gradle multi-module settings",
+                ));
+            }
+        }
+        if !found_sub {
+            services.push(unapproved_service(
+                project_id,
+                "Gradle Run".to_string(),
+                StackKind::JavaGradle,
+                gradle_bin,
+                vec!["run".into()],
+                false,
+                root.to_owned(),
+                None,
+                CommandSource::RepoDetected,
+                "Detected from Gradle project",
+            ));
+        }
+    } else if is_spring {
+        let port = detect_spring_port(root).unwrap_or(8080);
+        services.push(unapproved_service(
+            project_id,
+            "Spring Boot (Gradle)".to_string(),
+            StackKind::SpringBoot,
+            gradle_bin,
+            vec!["bootRun".into()],
+            false,
+            root.to_owned(),
+            Some(port),
+            CommandSource::RepoDetected,
+            "Detected from build.gradle with Spring Boot plugin",
+        ));
+    } else {
+        services.push(unapproved_service(
+            project_id,
+            "Gradle Run".to_string(),
+            StackKind::JavaGradle,
+            gradle_bin,
+            vec!["run".into()],
+            false,
+            root.to_owned(),
+            None,
+            CommandSource::RepoDetected,
+            "Detected from build.gradle",
+        ));
+    }
+
+    actions.push(repo_action(
+        "Gradle Test",
+        "Run tests with Gradle",
+        gradle_bin,
+        &["test"],
+        StackKind::JavaGradle,
+        Some(root.to_owned()),
+        false,
+    ));
+}
+
+fn parse_gradle_includes(settings_text: &str) -> Vec<String> {
+    let re = Regex::new(r#"include\s*\(?["']([^"']+)["']"#).unwrap();
+    re.captures_iter(settings_text)
+        .filter_map(|c| {
+            c.get(1)
+                .map(|m| m.as_str().trim_start_matches(':').to_string())
+        })
+        .filter(|s| !s.is_empty() && !s.contains(".."))
+        .collect()
+}
+
+fn detect_node_package_manager(root: &Path) -> (StackKind, &'static str) {
+    if root.join("bun.lockb").is_file() || root.join("bun.lock").is_file() {
+        (StackKind::NodeBun, "bun")
+    } else if root.join("pnpm-lock.yaml").is_file() || root.join("pnpm-workspace.yaml").is_file() {
+        (StackKind::NodePnpm, "pnpm")
+    } else if root.join("yarn.lock").is_file() {
+        (StackKind::NodeYarn, "yarn")
+    } else {
+        (StackKind::NodeNpm, "npm")
+    }
+}
+
+fn detect_node_workspace(
+    root: &Path,
+    project_id: &str,
+    stacks: &mut Vec<StackKind>,
+    services: &mut Vec<ServiceConfig>,
+    actions: &mut Vec<CustomAction>,
+) {
+    let pkg_path = root.join("package.json");
+    if !pkg_path.is_file() {
+        return;
+    }
+
+    let (pm_stack, pm_bin) = detect_node_package_manager(root);
+    stacks.push(pm_stack.clone());
+
+    let pkg_dirs = collect_node_packages(root);
+    for dir in pkg_dirs {
+        let p_path = dir.join("package.json");
+        let Ok(raw) = fs::read_to_string(&p_path) else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let pkg_name = json
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                dir.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("app")
+                    .to_string()
+            });
+
+        let deps_contains = |needle: &str| {
+            ["dependencies", "devDependencies"].iter().any(|section| {
+                json.get(*section)
+                    .and_then(|d| d.as_object())
+                    .is_some_and(|m| m.contains_key(needle))
+            })
+        };
+
+        let is_next = deps_contains("next");
+        let is_vite = deps_contains("vite")
+            || dir.join("vite.config.ts").is_file()
+            || dir.join("vite.config.js").is_file()
+            || dir.join("vite.config.mjs").is_file();
+
+        let svc_stack = if is_next {
+            stacks.push(StackKind::NextJs);
+            StackKind::NextJs
+        } else if is_vite {
+            stacks.push(StackKind::Vite);
+            StackKind::Vite
+        } else {
+            pm_stack.clone()
+        };
+
+        if let Some(scripts) = json.get("scripts").and_then(|s| s.as_object()) {
+            let run_script = if scripts.contains_key("dev") {
+                Some("dev")
+            } else if scripts.contains_key("start") {
+                Some("start")
+            } else {
+                None
+            };
+
+            if let Some(script_name) = run_script {
+                let script_body = scripts
+                    .get(script_name)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let default_port = extract_port_from_script(script_body).or(if is_next {
+                    Some(3000)
+                } else if is_vite {
+                    Some(5173)
+                } else {
+                    None
+                });
+                let args = match pm_bin {
+                    "npm" | "bun" => vec!["run".into(), script_name.into()],
+                    _ => vec![script_name.into()],
+                };
+                services.push(unapproved_service(
+                    project_id,
+                    format!("{pkg_name} ({script_name})"),
+                    svc_stack.clone(),
+                    pm_bin,
+                    args,
+                    false,
+                    dir.clone(),
+                    default_port,
+                    CommandSource::RepoDetected,
+                    &format!("Detected from package.json script '{script_name}'"),
+                ));
+            }
+
+            if scripts.contains_key("build") && dir == root {
+                let args = match pm_bin {
+                    "npm" | "bun" => ["run", "build"],
+                    _ => ["build", ""],
+                };
+                let slice: Vec<&str> = args.into_iter().filter(|s| !s.is_empty()).collect();
+                actions.push(repo_action(
+                    "Build",
+                    "Run package.json build script",
+                    pm_bin,
+                    &slice,
+                    pm_stack.clone(),
+                    Some(dir.clone()),
+                    false,
+                ));
+            }
+            if scripts.contains_key("test") && dir == root {
+                let args = match pm_bin {
+                    "npm" | "bun" => ["run", "test"],
+                    _ => ["test", ""],
+                };
+                let slice: Vec<&str> = args.into_iter().filter(|s| !s.is_empty()).collect();
+                actions.push(repo_action(
+                    "Test",
+                    "Run package.json test script",
+                    pm_bin,
+                    &slice,
+                    pm_stack.clone(),
+                    Some(dir.clone()),
+                    false,
+                ));
+            }
+            if scripts.contains_key("lint") && dir == root {
+                let args = match pm_bin {
+                    "npm" | "bun" => ["run", "lint"],
+                    _ => ["lint", ""],
+                };
+                let slice: Vec<&str> = args.into_iter().filter(|s| !s.is_empty()).collect();
+                actions.push(repo_action(
+                    "Lint",
+                    "Run package.json lint script",
+                    pm_bin,
+                    &slice,
+                    pm_stack.clone(),
+                    Some(dir.clone()),
+                    false,
+                ));
+            }
+        }
+    }
+}
+
+fn collect_node_packages(root: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![root.to_owned()];
+    let mut patterns = Vec::new();
+
+    if let Ok(raw) = fs::read_to_string(root.join("pnpm-workspace.yaml"))
+        && let Ok(yaml) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&raw)
+        && let Some(seq) = yaml.get("packages").and_then(|v| v.as_sequence())
+    {
+        for item in seq {
+            if let Some(s) = item.as_str() {
+                patterns.push(s.to_string());
+            }
+        }
+    }
+    if patterns.is_empty()
+        && let Ok(raw) = fs::read_to_string(root.join("package.json"))
+        && let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        if let Some(arr) = json.get("workspaces").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    patterns.push(s.to_string());
+                }
+            }
+        } else if let Some(arr) = json
+            .get("workspaces")
+            .and_then(|w| w.get("packages"))
+            .and_then(|v| v.as_array())
+        {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    patterns.push(s.to_string());
+                }
+            }
+        }
+    }
+
+    for pat in patterns {
+        if pat.starts_with('!') || pat.contains("..") {
+            continue;
+        }
+        let cleaned = pat.trim_end_matches("/*").trim_end_matches("/**");
+        let base = root.join(cleaned);
+        if !base.is_dir() {
+            continue;
+        }
+        if pat.ends_with('*') {
+            if let Ok(entries) = fs::read_dir(&base) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() && p.join("package.json").is_file() && !dirs.contains(&p) {
+                        dirs.push(p);
+                    }
+                }
+            }
+        } else if base.join("package.json").is_file() && !dirs.contains(&base) {
+            dirs.push(base);
+        }
+    }
+    dirs
+}
+
+fn extract_port_from_script(script: &str) -> Option<u16> {
+    let re = Regex::new(r"(?:--port|-p|--PORT|PORT=)\s*(\d{2,5})").unwrap();
+    re.captures(script)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<u16>().ok())
+}
+
+fn detect_php(
+    root: &Path,
+    project_id: &str,
+    stacks: &mut Vec<StackKind>,
+    services: &mut Vec<ServiceConfig>,
+    actions: &mut Vec<CustomAction>,
+) {
+    let is_laravel = root.join("artisan").is_file();
+    let composer_raw = fs::read_to_string(root.join("composer.json")).unwrap_or_default();
+    let has_php_files = root.join("index.php").is_file()
+        || root.join("public/index.php").is_file()
+        || root.join("composer.json").is_file();
+
+    if is_laravel {
+        stacks.push(StackKind::Laravel);
+        services.push(unapproved_service(
+            project_id,
+            "Laravel Server".to_string(),
+            StackKind::Laravel,
+            "php",
+            vec![
+                "artisan".into(),
+                "serve".into(),
+                "--host=127.0.0.1".into(),
+                "--port=8000".into(),
+            ],
+            false,
+            root.to_owned(),
+            Some(8000),
+            CommandSource::RepoDetected,
+            "Detected from artisan file",
+        ));
+
+        let uses_horizon = composer_raw.contains("laravel/horizon");
+        if uses_horizon {
+            stacks.push(StackKind::LaravelHorizon);
+            services.push(unapproved_service(
+                project_id,
+                "Laravel Horizon".to_string(),
+                StackKind::LaravelHorizon,
+                "php",
+                vec!["artisan".into(), "horizon".into()],
+                false,
+                root.to_owned(),
+                None,
+                CommandSource::RepoDetected,
+                "Detected laravel/horizon in composer.json",
+            ));
+        } else {
+            stacks.push(StackKind::LaravelQueue);
+            services.push(unapproved_service(
+                project_id,
+                "Laravel Queue Worker".to_string(),
+                StackKind::LaravelQueue,
+                "php",
+                vec!["artisan".into(), "queue:work".into(), "--tries=3".into()],
+                false,
+                root.to_owned(),
+                None,
+                CommandSource::RepoDetected,
+                "Detected Laravel project queue worker",
+            ));
+        }
+
+        actions.push(repo_action(
+            "Artisan Migrate",
+            "Run pending Laravel database migrations",
+            "php",
+            &["artisan", "migrate"],
+            StackKind::Laravel,
+            Some(root.to_owned()),
+            false,
+        ));
+        actions.push(repo_action(
+            "Optimize Clear",
+            "Clear cached Laravel config, routes, and views",
+            "php",
+            &["artisan", "optimize:clear"],
+            StackKind::Laravel,
+            Some(root.to_owned()),
+            false,
+        ));
+    } else if has_php_files {
+        stacks.push(StackKind::PhpBuiltin);
+        let docroot = if root.join("public").is_dir() {
+            "public"
+        } else {
+            "."
+        };
+        services.push(unapproved_service(
+            project_id,
+            "PHP Built-in Server".to_string(),
+            StackKind::PhpBuiltin,
+            "php",
+            vec![
+                "-S".into(),
+                "127.0.0.1:8080".into(),
+                "-t".into(),
+                docroot.into(),
+            ],
+            false,
+            root.to_owned(),
+            Some(8080),
+            CommandSource::RepoDetected,
+            "Detected PHP entry point or composer.json",
+        ));
+    }
+}
+
+fn detect_rust(
+    root: &Path,
+    project_id: &str,
+    stacks: &mut Vec<StackKind>,
+    services: &mut Vec<ServiceConfig>,
+    actions: &mut Vec<CustomAction>,
+) {
+    let cargo_path = root.join("Cargo.toml");
+    if !cargo_path.is_file() {
+        return;
+    }
+    let raw = fs::read_to_string(&cargo_path).unwrap_or_default();
+    let parsed: toml::Table = raw.parse().unwrap_or_default();
+    stacks.push(StackKind::RustCargo);
+
+    let has_bin = root.join("src/main.rs").is_file() || parsed.contains_key("bin");
+    if has_bin {
+        services.push(unapproved_service(
+            project_id,
+            "Cargo Run".to_string(),
+            StackKind::RustCargo,
+            "cargo",
+            vec!["run".into()],
+            false,
+            root.to_owned(),
+            None,
+            CommandSource::RepoDetected,
+            "Detected Rust binary crate in Cargo.toml",
+        ));
+        services.push(unapproved_service(
+            project_id,
+            "Cargo Watch".to_string(),
+            StackKind::RustCargoWatch,
+            "cargo",
+            vec!["watch".into(), "-x".into(), "run".into()],
+            false,
+            root.to_owned(),
+            None,
+            CommandSource::RepoDetected,
+            "Detected Rust binary crate (requires cargo-watch installed)",
+        ));
+    } else if let Some(members) = parsed
+        .get("workspace")
+        .and_then(|w| w.get("members"))
+        .and_then(|m| m.as_array())
+    {
+        for member in members {
+            let Some(rel) = member.as_str() else {
+                continue;
+            };
+            if rel.contains('*') || rel.contains("..") {
+                continue;
+            }
+            let member_dir = root.join(rel);
+            if member_dir.join("src/main.rs").is_file() {
+                let pkg_name = fs::read_to_string(member_dir.join("Cargo.toml"))
+                    .ok()
+                    .and_then(|t| t.parse::<toml::Table>().ok())
+                    .and_then(|tbl| {
+                        tbl.get("package")
+                            .and_then(|p| p.get("name"))
+                            .and_then(|n| n.as_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| rel.to_string());
+                services.push(unapproved_service(
+                    project_id,
+                    format!("cargo run ({pkg_name})"),
+                    StackKind::RustCargo,
+                    "cargo",
+                    vec!["run".into(), "-p".into(), pkg_name],
+                    false,
+                    root.to_owned(),
+                    None,
+                    CommandSource::RepoDetected,
+                    "Detected Rust workspace binary member",
+                ));
+            }
+        }
+    }
+
+    actions.push(repo_action(
+        "Cargo Test",
+        "Run workspace test suite",
+        "cargo",
+        &["test"],
+        StackKind::RustCargo,
+        Some(root.to_owned()),
+        false,
+    ));
+    actions.push(repo_action(
+        "Cargo Clippy",
+        "Run clippy linter",
+        "cargo",
+        &["clippy", "--all-targets"],
+        StackKind::RustCargo,
+        Some(root.to_owned()),
+        false,
+    ));
+}
+
+fn detect_docker_compose(
+    root: &Path,
+    project_id: &str,
+    stacks: &mut Vec<StackKind>,
+    services: &mut Vec<ServiceConfig>,
+    actions: &mut Vec<CustomAction>,
+    warnings: &mut Vec<String>,
+) {
+    let compose_names = [
+        "compose.yml",
+        "compose.yaml",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+    ];
+    let Some(compose_file) = compose_names
+        .iter()
+        .map(|n| root.join(n))
+        .find(|p| p.is_file())
+    else {
+        return;
+    };
+
+    stacks.push(StackKind::DockerCompose);
+    let file_name = compose_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("compose.yml")
+        .to_string();
+
+    if let Ok(raw) = fs::read_to_string(&compose_file) {
+        match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&raw) {
+            Ok(yaml) => {
+                if let Some(svcs) = yaml.get("services").and_then(|v| v.as_mapping()) {
+                    for (k, v) in svcs {
+                        let Some(svc_name) = k.as_str() else {
+                            continue;
+                        };
+                        let port = v
+                            .get("ports")
+                            .and_then(|p| p.as_sequence())
+                            .and_then(|seq| seq.first())
+                            .and_then(parse_compose_host_port);
+                        services.push(unapproved_service(
+                            project_id,
+                            format!("compose: {svc_name}"),
+                            StackKind::DockerCompose,
+                            "docker",
+                            vec![
+                                "compose".into(),
+                                "-f".into(),
+                                file_name.clone(),
+                                "up".into(),
+                                svc_name.to_string(),
+                            ],
+                            false,
+                            root.to_owned(),
+                            port,
+                            CommandSource::RepoDetected,
+                            &format!("Detected Docker Compose v2 service in {file_name}"),
+                        ));
+                    }
+                }
+            }
+            Err(e) => warnings.push(format!("Could not parse {file_name}: {e}")),
+        }
+    }
+
+    actions.push(repo_action(
+        "Compose Up (Detached)",
+        "Start all Docker Compose services in detached mode",
+        "docker",
+        &["compose", "-f", &file_name, "up", "-d"],
+        StackKind::DockerCompose,
+        Some(root.to_owned()),
+        false,
+    ));
+    actions.push(repo_action(
+        "Compose Down",
+        "Stop and remove Docker Compose containers",
+        "docker",
+        &["compose", "-f", &file_name, "down"],
+        StackKind::DockerCompose,
+        Some(root.to_owned()),
+        false,
+    ));
+}
+
+fn parse_compose_host_port(val: &serde_yaml_ng::Value) -> Option<u16> {
+    if let Some(s) = val.as_str() {
+        // Formats: "8080:80", "127.0.0.1:8080:80", "8080:80/tcp", "8080"
+        let trimmed = s.split('/').next().unwrap_or(s);
+        let parts: Vec<&str> = trimmed.split(':').collect();
+        let candidate = match parts.len() {
+            1 => parts[0],
+            2 => parts[0],
+            3 => parts[1],
+            _ => return None,
+        };
+        candidate.parse::<u16>().ok()
+    } else if let Some(map) = val.as_mapping() {
+        map.get("published")
+            .and_then(|p| {
+                p.as_u64()
+                    .or_else(|| p.as_str().and_then(|s| s.parse().ok()))
+            })
+            .and_then(|n| u16::try_from(n).ok())
+    } else {
+        None
+    }
+}
+
+fn detect_custom_toml(
+    root: &Path,
+    project_id: &str,
+    detectors: &[CustomDetectorDef],
+    stacks: &mut Vec<StackKind>,
+    services: &mut Vec<ServiceConfig>,
+) {
+    for det in detectors {
+        let markers_ok = !det.marker_files.is_empty()
+            && det.marker_files.iter().all(|rel| {
+                resolve_within_root(root, Path::new(rel))
+                    .map(|p| p.is_file())
+                    .unwrap_or(false)
+            });
+        if !markers_ok {
+            continue;
+        }
+        if let Some(ref cm) = det.content_match {
+            let matches = resolve_within_root(root, Path::new(&cm.file))
+                .ok()
+                .and_then(|p| fs::read_to_string(p).ok())
+                .is_some_and(|txt| txt.contains(&cm.contains));
+            if !matches {
+                continue;
+            }
+        }
+        let label = det.stack_label.clone().unwrap_or_else(|| det.name.clone());
+        let stack = StackKind::Custom(label);
+        stacks.push(stack.clone());
+        services.push(unapproved_service(
+            project_id,
+            det.service_name.clone(),
+            stack,
+            &det.command,
+            det.args.clone(),
+            det.use_shell,
+            root.to_owned(),
+            det.default_port,
+            CommandSource::CustomDetector,
+            &format!("Matched custom detector '{}'", det.name),
+        ));
+    }
+}
+
+fn dedup_stacks(stacks: &mut Vec<StackKind>) {
+    let mut seen = Vec::new();
+    for s in stacks.drain(..) {
+        if !seen.contains(&s) {
+            seen.push(s);
+        }
+    }
+    *stacks = seen;
+}

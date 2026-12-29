@@ -1,0 +1,30 @@
+[package]
+name = "devpanel-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Native macOS GUI for DevPanel built with eframe/egui"
+
+[[bin]]
+name = "DevPanel"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+devpanel-core.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+eframe.workspace = true
+egui.workspace = true
+rfd.workspace = true
+tray-icon.workspace = true
+muda.workspace = true
+image.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+open = "5"
