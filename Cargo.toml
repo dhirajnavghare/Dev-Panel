@@ -37,8 +37,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 # Security & Utilities
 regex = "1.13"
-sha2 = "0.10"
-md-5 = "0.10"
+sha2 = "0.11"
+md-5 = "0.11"
 hex = "0.4"
 rand = "0.9"
 subtle = "2.6"
@@ -59,8 +59,8 @@ libproc = "0.15"
 sysinfo = "0.38"
 
 # GUI
-eframe = "0.34"
-egui = "0.34"
+eframe = "0.35"
+egui = "0.35"
 rfd = "0.18"
 tray-icon = "0.29"
 muda = "0.22"

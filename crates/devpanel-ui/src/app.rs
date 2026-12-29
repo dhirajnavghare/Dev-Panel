@@ -903,7 +903,7 @@ impl eframe::App for DevPanelApp {
                     .stroke(Stroke::new(1.0, p.border))
                     .inner_margin(Margin::symmetric(12, 14)),
             )
-            .show_inside(ui, |ui| self.render_sidebar(ui, &p));
+            .show(ui, |ui| self.render_sidebar(ui, &p));
 
         // --- Bottom Output Drawer ---
         if self.drawer_open {
@@ -917,7 +917,7 @@ impl eframe::App for DevPanelApp {
                         .stroke(Stroke::new(1.0, p.border))
                         .inner_margin(Margin::same(10)),
                 )
-                .show_inside(ui, |ui| self.render_drawer(ui, &p));
+                .show(ui, |ui| self.render_drawer(ui, &p));
         }
 
         // --- Top Toolbar ---
@@ -929,7 +929,7 @@ impl eframe::App for DevPanelApp {
                     .stroke(Stroke::new(1.0, p.border))
                     .inner_margin(Margin::symmetric(20, 10)),
             )
-            .show_inside(ui, |ui| self.render_topbar(ui, &p));
+            .show(ui, |ui| self.render_topbar(ui, &p));
 
         // --- Central Workspace ---
         egui::CentralPanel::default()
@@ -938,7 +938,7 @@ impl eframe::App for DevPanelApp {
                     .fill(p.bg_canvas)
                     .inner_margin(Margin::symmetric(24, 20)),
             )
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.active_view {
