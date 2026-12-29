@@ -7,22 +7,35 @@
 //! detection, opt-in in-memory shell history discovery, runtime version
 //! resolution, LAN QR exposure management, local UDS IPC, and feature modules.
 
+pub mod apps;
 pub mod audit;
+pub mod clipboard;
 pub mod config;
 pub mod detect;
 pub mod doctor;
+pub mod env_manager;
 pub mod error;
+pub mod file_utils;
+pub mod files;
+pub mod fuzzy;
 pub mod history;
 pub mod ipc;
 pub mod lan;
+pub mod macos_native;
 pub mod models;
 pub mod modules;
+pub mod permissions;
 pub mod process;
+pub mod processes;
 pub mod runtime;
 pub mod runtimes;
 pub mod security;
 pub mod shell_env;
+pub mod shortcuts;
+pub mod storage;
 pub mod system;
+pub mod system_utils;
+pub mod workspaces;
 
 pub use error::{DevPanelError, Result};
 pub use models::SCHEMA_VERSION;

@@ -604,6 +604,27 @@ pub fn render_ports(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                 }
             });
         });
+        ui.add_space(SPACE_XS);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Quick ports:")
+                    .size(TEXT_CAPTION)
+                    .color(p.text_muted),
+            );
+            for qp in [
+                3000u16, 3001, 4000, 4200, 5000, 5173, 5432, 6379, 8000, 8080, 8081, 9000,
+            ] {
+                let s = qp.to_string();
+                let active = app.port_search == s;
+                if ui.selectable_label(active, &s).clicked() {
+                    if active {
+                        app.port_search.clear();
+                    } else {
+                        app.port_search = s;
+                    }
+                }
+            }
+        });
     });
 
     ui.add_space(SPACE_MD);

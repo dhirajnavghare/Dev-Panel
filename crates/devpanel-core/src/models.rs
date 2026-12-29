@@ -61,6 +61,16 @@ pub struct AppConfig {
     pub mcp: McpSettings,
     #[serde(default)]
     pub crash_recovery: CrashRecoveryDefaults,
+    #[serde(default)]
+    pub shortcuts: crate::shortcuts::ShortcutsConfig,
+    #[serde(default)]
+    pub clipboard: crate::clipboard::ClipboardSettings,
+    #[serde(default)]
+    pub favorite_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub recent_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub favorite_project_ids: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -72,6 +82,11 @@ impl Default for AppConfig {
             lan: LanSettings::default(),
             mcp: McpSettings::default(),
             crash_recovery: CrashRecoveryDefaults::default(),
+            shortcuts: crate::shortcuts::ShortcutsConfig::default(),
+            clipboard: crate::clipboard::ClipboardSettings::default(),
+            favorite_dirs: Vec::new(),
+            recent_dirs: Vec::new(),
+            favorite_project_ids: Vec::new(),
         }
     }
 }

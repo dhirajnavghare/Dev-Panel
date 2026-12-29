@@ -66,5 +66,13 @@ Dev-Panel/
 ## Configuration Locations
 
 - Override: `DEVPANEL_CONFIG_DIR` (redirects both config and data directories for isolation & testing).
-- Default Config: `~/.config/devpanel/` (`config.toml`, `projects.toml`, `profiles.toml`, `detectors.toml`, `services.toml`, `actions.toml`, `mcp_token`).
-- Default Data/State: `~/Library/Application Support/DevPanel/` (`state.json`, `backups/`, `audit.log`, `devpanel.sock`).
+- Default Config: `~/.config/devpanel/` (`config.toml`, `projects.toml`, `profiles.toml`, `workspaces.toml`, `env_overrides.toml`, `detectors.toml`, `services.toml`, `actions.toml`, `mcp_token`).
+- Default Data/State: `~/Library/Application Support/DevPanel/` (`state.json`, `backups/`, `audit.log`, `devpanel.sock`, optional `clipboard_history.json` only when opted in).
+
+## Unified Productivity & System Modules
+
+Added cleanly without rewriting existing Phases 1–4 modules:
+
+- **Core (`devpanel-core`)**: `fuzzy.rs`, `macos_native.rs` (`NSFileManager` Trash, `NSWorkspace` frontmost app, safe zero-shell `open`/`qlmanage`), `permissions.rs`, `shortcuts.rs`, `files.rs`, `clipboard.rs`, `apps.rs`, `processes.rs`, `env_manager.rs`, `workspaces.rs`, `storage.rs`, `file_utils.rs`, `system_utils.rs`.
+- **UI (`devpanel-ui`)**: `hotkeys.rs` (`global-hotkey` Carbon background shortcuts + `arboard` watcher), `views_files.rs`, `views_productivity.rs` (Quick Launcher, Clipboard, Apps, Workspaces), `views_monitor.rs` (Processes, Environment, Storage w/ treemap), `views_utilities.rs` (File & System/Network Utilities), plus Settings → `Shortcuts` and `Permissions` and Ports quick filter chips (`3000..9000`).
+- **Concurrency**: Heavy operations (directory recursive search, folder size calculation, app bundle discovery/sizing, storage analysis) execute off the UI thread using `std::thread::spawn` + `mpsc::channel` + `Arc<AtomicBool>` cancellation tokens, keeping the `eframe`/`egui` render loop responsive.

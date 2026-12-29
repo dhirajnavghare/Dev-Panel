@@ -1,12 +1,17 @@
 mod app;
 mod design_system;
+mod hotkeys;
 mod modals;
 mod onboarding;
 mod theme;
 mod tray;
+mod views_files;
+mod views_monitor;
 mod views_overview;
+mod views_productivity;
 mod views_services;
 mod views_settings;
+mod views_utilities;
 
 use devpanel_core::config::AppPaths;
 use devpanel_core::runtime::spawn_engine;
