@@ -70,7 +70,7 @@ pub fn render_onboarding_wizard(app: &mut DevPanelApp, ctx: &egui::Context, p: &
                         .color(p.text_muted),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("Skip Setup").clicked() {
+                    if secondary_button(ui, p, None, "Skip Setup").clicked() {
                         app.onboarding_force_open = false;
                         app.onboarding_step = 0;
                         let _ = app.engine.send(EngineCommand::CompleteOnboarding);
@@ -424,12 +424,13 @@ pub fn render_onboarding_wizard(app: &mut DevPanelApp, ctx: &egui::Context, p: &
             ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                 ui.add_space(SPACE_XS);
                 ui.horizontal(|ui| {
-                    if step > 0 && secondary_button(ui, p, None, "← Back").clicked() {
+                    if step > 0 && secondary_button(ui, p, Some(Icon::ArrowLeft), "Back").clicked()
+                    {
                         app.onboarding_step = step - 1;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if step < 6 {
-                            if primary_button(ui, p, None, "Next →").clicked() {
+                            if primary_button(ui, p, Some(Icon::ArrowRight), "Next").clicked() {
                                 app.onboarding_step = step + 1;
                             }
                         } else if primary_button(ui, p, Some(Icon::Check), "Finish Setup").clicked()

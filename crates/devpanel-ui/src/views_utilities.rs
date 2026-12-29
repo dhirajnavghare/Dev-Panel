@@ -40,8 +40,22 @@ pub enum SysUtilTab {
     Ssh,
 }
 
+pub enum FileUtilResult {
+    TextDiff(Result<Vec<DiffLine>, String>),
+    BinaryCompare(Result<BinaryCompareResult, String>),
+    DirCompare(Result<Vec<DirCompareItem>, String>),
+    Hashes(Result<FileHashes, String>),
+    RenamePreview(Vec<RenamePreviewItem>),
+    RenameApplied(Result<usize, String>),
+    ArchiveOp(Result<String, String>),
+    SyncPreview(Result<Vec<(PathBuf, &'static str)>, String>),
+    SyncApplied(Result<usize, String>),
+}
+
 pub struct UtilitiesState {
     pub file_tab: FileUtilTab,
+    pub file_rx: Option<std::sync::mpsc::Receiver<FileUtilResult>>,
+    pub file_busy_label: Option<String>,
     pub left_path: String,
     pub right_path: String,
     pub diff_lines: Option<Vec<DiffLine>>,
@@ -87,6 +101,8 @@ impl Default for UtilitiesState {
     fn default() -> Self {
         Self {
             file_tab: FileUtilTab::Compare,
+            file_rx: None,
+            file_busy_label: None,
             left_path: String::new(),
             right_path: String::new(),
             diff_lines: None,
@@ -133,18 +149,58 @@ impl Default for UtilitiesState {
 // =========================================================================
 
 pub fn render_file_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
-    segmented_tabs(
-        ui,
-        p,
-        &mut app.utils_state.file_tab,
-        &[
-            (FileUtilTab::Compare, Icon::Layers, "Compare"),
-            (FileUtilTab::Hashes, Icon::Shield, "Hashes"),
-            (FileUtilTab::BatchRename, Icon::Edit, "Batch Rename"),
-            (FileUtilTab::Archives, Icon::Folder, "Archives"),
-            (FileUtilTab::FolderSync, Icon::Refresh, "Folder Sync"),
-        ],
-    );
+    // Drain completed background file utility jobs without blocking the GUI thread.
+    if let Some(ref rx) = app.utils_state.file_rx
+        && let Ok(res) = rx.try_recv()
+    {
+        app.utils_state.file_rx = None;
+        app.utils_state.file_busy_label = None;
+        match res {
+            FileUtilResult::TextDiff(Ok(lines)) => app.utils_state.diff_lines = Some(lines),
+            FileUtilResult::BinaryCompare(Ok(r)) => app.utils_state.bin_result = Some(r),
+            FileUtilResult::DirCompare(Ok(r)) => app.utils_state.dir_diff = Some(r),
+            FileUtilResult::Hashes(Ok(h)) => app.utils_state.hashes = Some(h),
+            FileUtilResult::RenamePreview(items) => app.utils_state.rename_preview = items,
+            FileUtilResult::RenameApplied(Ok(n)) => {
+                app.push_toast(format!("Renamed {n} file(s)."), false);
+                app.utils_state.rename_preview.clear();
+            }
+            FileUtilResult::ArchiveOp(Ok(msg)) => app.push_toast(msg, false),
+            FileUtilResult::SyncPreview(Ok(plan)) => app.utils_state.sync_plan = plan,
+            FileUtilResult::SyncApplied(Ok(n)) => {
+                app.push_toast(format!("Synced {n} file(s)."), false);
+                app.utils_state.sync_plan.clear();
+            }
+            FileUtilResult::TextDiff(Err(e))
+            | FileUtilResult::BinaryCompare(Err(e))
+            | FileUtilResult::DirCompare(Err(e))
+            | FileUtilResult::Hashes(Err(e))
+            | FileUtilResult::RenameApplied(Err(e))
+            | FileUtilResult::ArchiveOp(Err(e))
+            | FileUtilResult::SyncPreview(Err(e))
+            | FileUtilResult::SyncApplied(Err(e)) => app.push_toast(e, true),
+        }
+    }
+    let file_busy = app.utils_state.file_rx.is_some();
+
+    ui.horizontal_wrapped(|ui| {
+        segmented_tabs(
+            ui,
+            p,
+            &mut app.utils_state.file_tab,
+            &[
+                (FileUtilTab::Compare, Icon::Layers, "Compare"),
+                (FileUtilTab::Hashes, Icon::Shield, "Hashes"),
+                (FileUtilTab::BatchRename, Icon::Edit, "Batch Rename"),
+                (FileUtilTab::Archives, Icon::Folder, "Archives"),
+                (FileUtilTab::FolderSync, Icon::Refresh, "Folder Sync"),
+            ],
+        );
+        if let Some(ref lbl) = app.utils_state.file_busy_label {
+            ui.spinner();
+            ui.label(RichText::new(lbl).size(TEXT_META).color(p.text_muted));
+        }
+    });
     ui.add_space(SPACE_SM);
 
     match app.utils_state.file_tab {
@@ -154,34 +210,51 @@ pub fn render_file_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                 ui.add_space(SPACE_XS);
                 path_picker_row(ui, p, "Left:", &mut app.utils_state.left_path, false);
                 path_picker_row(ui, p, "Right:", &mut app.utils_state.right_path, false);
-                ui.horizontal_wrapped(|ui| {
-                    if primary_button(ui, p, Some(Icon::Layers), "Text Diff").clicked() {
-                        match diff_text_files(
-                            &PathBuf::from(&app.utils_state.left_path),
-                            &PathBuf::from(&app.utils_state.right_path),
-                        ) {
-                            Ok(lines) => app.utils_state.diff_lines = Some(lines),
-                            Err(e) => app.push_toast(e.to_string(), true),
+                ui.add_enabled_ui(!file_busy, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if primary_button(ui, p, Some(Icon::Layers), "Text Diff").clicked() {
+                            let left = PathBuf::from(&app.utils_state.left_path);
+                            let right = PathBuf::from(&app.utils_state.right_path);
+                            spawn_file_job(
+                                &mut app.utils_state,
+                                "Diffing text files…",
+                                move || {
+                                    FileUtilResult::TextDiff(
+                                        diff_text_files(&left, &right).map_err(|e| e.to_string()),
+                                    )
+                                },
+                            );
                         }
-                    }
-                    if secondary_button(ui, p, Some(Icon::Cpu), "Binary Compare").clicked() {
-                        match compare_binary_files(
-                            &PathBuf::from(&app.utils_state.left_path),
-                            &PathBuf::from(&app.utils_state.right_path),
-                        ) {
-                            Ok(r) => app.utils_state.bin_result = Some(r),
-                            Err(e) => app.push_toast(e.to_string(), true),
+                        if secondary_button(ui, p, Some(Icon::Cpu), "Binary Compare").clicked() {
+                            let left = PathBuf::from(&app.utils_state.left_path);
+                            let right = PathBuf::from(&app.utils_state.right_path);
+                            spawn_file_job(
+                                &mut app.utils_state,
+                                "Comparing binary files…",
+                                move || {
+                                    FileUtilResult::BinaryCompare(
+                                        compare_binary_files(&left, &right)
+                                            .map_err(|e| e.to_string()),
+                                    )
+                                },
+                            );
                         }
-                    }
-                    if secondary_button(ui, p, Some(Icon::Folder), "Compare Folders").clicked() {
-                        match compare_directories(
-                            &PathBuf::from(&app.utils_state.left_path),
-                            &PathBuf::from(&app.utils_state.right_path),
-                        ) {
-                            Ok(r) => app.utils_state.dir_diff = Some(r),
-                            Err(e) => app.push_toast(e.to_string(), true),
+                        if secondary_button(ui, p, Some(Icon::Folder), "Compare Folders").clicked()
+                        {
+                            let left = PathBuf::from(&app.utils_state.left_path);
+                            let right = PathBuf::from(&app.utils_state.right_path);
+                            spawn_file_job(
+                                &mut app.utils_state,
+                                "Comparing folders…",
+                                move || {
+                                    FileUtilResult::DirCompare(
+                                        compare_directories(&left, &right)
+                                            .map_err(|e| e.to_string()),
+                                    )
+                                },
+                            );
                         }
-                    }
+                    });
                 });
             });
             if let Some(ref b) = app.utils_state.bin_result {
@@ -253,12 +326,14 @@ pub fn render_file_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                     Some("Streamed locally without uploading anything."),
                 );
                 path_picker_row(ui, p, "File:", &mut app.utils_state.hash_path, false);
-                if primary_button(ui, p, Some(Icon::Shield), "Compute Hashes").clicked() {
-                    match hash_file_all(&PathBuf::from(&app.utils_state.hash_path)) {
-                        Ok(h) => app.utils_state.hashes = Some(h),
-                        Err(e) => app.push_toast(e.to_string(), true),
+                ui.add_enabled_ui(!file_busy, |ui| {
+                    if primary_button(ui, p, Some(Icon::Shield), "Compute Hashes").clicked() {
+                        let path = PathBuf::from(&app.utils_state.hash_path);
+                        spawn_file_job(&mut app.utils_state, "Computing checksums…", move || {
+                            FileUtilResult::Hashes(hash_file_all(&path).map_err(|e| e.to_string()))
+                        });
                     }
-                }
+                });
                 if let Some(h) = app.utils_state.hashes.clone() {
                     ui.add_space(SPACE_SM);
                     for (lbl, val) in [
@@ -314,32 +389,41 @@ pub fn render_file_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                     );
                     ui.checkbox(&mut app.utils_state.rename_rule.sequential, "Numbering");
                 });
-                ui.horizontal(|ui| {
-                    if secondary_button(ui, p, Some(Icon::Search), "Preview Rename").clicked() {
-                        let dir = PathBuf::from(&app.utils_state.rename_dir);
-                        let mut files = Vec::new();
-                        if let Ok(rd) = std::fs::read_dir(&dir) {
-                            for e in rd.flatten() {
-                                if e.path().is_file() {
-                                    files.push(e.path());
-                                }
-                            }
+                ui.add_enabled_ui(!file_busy, |ui| {
+                    ui.horizontal(|ui| {
+                        if secondary_button(ui, p, Some(Icon::Search), "Preview Rename").clicked() {
+                            let dir = PathBuf::from(&app.utils_state.rename_dir);
+                            let rule = app.utils_state.rename_rule.clone();
+                            spawn_file_job(
+                                &mut app.utils_state,
+                                "Scanning folder for rename…",
+                                move || {
+                                    let mut files = Vec::new();
+                                    if let Ok(rd) = std::fs::read_dir(&dir) {
+                                        for e in rd.flatten() {
+                                            if e.path().is_file() {
+                                                files.push(e.path());
+                                            }
+                                        }
+                                    }
+                                    files.sort();
+                                    FileUtilResult::RenamePreview(preview_batch_rename(
+                                        &files, &rule,
+                                    ))
+                                },
+                            );
                         }
-                        files.sort();
-                        app.utils_state.rename_preview =
-                            preview_batch_rename(&files, &app.utils_state.rename_rule);
-                    }
-                    if !app.utils_state.rename_preview.is_empty()
-                        && primary_button(ui, p, Some(Icon::Check), "Apply Rename").clicked()
-                    {
-                        match apply_batch_rename(&app.utils_state.rename_preview, true) {
-                            Ok(n) => {
-                                app.push_toast(format!("Renamed {n} file(s)."), false);
-                                app.utils_state.rename_preview.clear();
-                            }
-                            Err(e) => app.push_toast(e.to_string(), true),
+                        if !app.utils_state.rename_preview.is_empty()
+                            && primary_button(ui, p, Some(Icon::Check), "Apply Rename").clicked()
+                        {
+                            let preview = app.utils_state.rename_preview.clone();
+                            spawn_file_job(&mut app.utils_state, "Renaming files…", move || {
+                                FileUtilResult::RenameApplied(
+                                    apply_batch_rename(&preview, true).map_err(|e| e.to_string()),
+                                )
+                            });
                         }
-                    }
+                    });
                 });
                 for it in &app.utils_state.rename_preview {
                     ui.horizontal(|ui| {
@@ -380,45 +464,57 @@ pub fn render_file_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                 );
                 path_picker_row(ui, p, "Source:", &mut app.utils_state.archive_src, false);
                 path_picker_row(ui, p, "Target:", &mut app.utils_state.archive_dst, false);
-                ui.horizontal_wrapped(|ui| {
-                    if primary_button(ui, p, Some(Icon::Plus), "Create ZIP").clicked() {
-                        match create_zip_archive(
-                            &[PathBuf::from(&app.utils_state.archive_src)],
-                            &PathBuf::from(&app.utils_state.archive_dst),
-                        ) {
-                            Ok(n) => app.push_toast(format!("Packed {n} file(s) into ZIP."), false),
-                            Err(e) => app.push_toast(e.to_string(), true),
+                ui.add_enabled_ui(!file_busy, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if primary_button(ui, p, Some(Icon::Plus), "Create ZIP").clicked() {
+                            let src = PathBuf::from(&app.utils_state.archive_src);
+                            let dst = PathBuf::from(&app.utils_state.archive_dst);
+                            spawn_file_job(&mut app.utils_state, "Creating ZIP…", move || {
+                                FileUtilResult::ArchiveOp(
+                                    create_zip_archive(&[src], &dst)
+                                        .map(|n| format!("Packed {n} file(s) into ZIP."))
+                                        .map_err(|e| e.to_string()),
+                                )
+                            });
                         }
-                    }
-                    if secondary_button(ui, p, Some(Icon::Folder), "Extract ZIP").clicked() {
-                        match extract_zip_safe(
-                            &PathBuf::from(&app.utils_state.archive_src),
-                            &PathBuf::from(&app.utils_state.archive_dst),
-                        ) {
-                            Ok(n) => app.push_toast(format!("Extracted {n} file(s)."), false),
-                            Err(e) => app.push_toast(e.to_string(), true),
+                        if secondary_button(ui, p, Some(Icon::Folder), "Extract ZIP").clicked() {
+                            let src = PathBuf::from(&app.utils_state.archive_src);
+                            let dst = PathBuf::from(&app.utils_state.archive_dst);
+                            spawn_file_job(&mut app.utils_state, "Extracting ZIP…", move || {
+                                FileUtilResult::ArchiveOp(
+                                    extract_zip_safe(&src, &dst)
+                                        .map(|n| format!("Extracted {n} file(s)."))
+                                        .map_err(|e| e.to_string()),
+                                )
+                            });
                         }
-                    }
-                    if secondary_button(ui, p, Some(Icon::Plus), "Create TAR.GZ").clicked() {
-                        match create_tar_gz_archive(
-                            &[PathBuf::from(&app.utils_state.archive_src)],
-                            &PathBuf::from(&app.utils_state.archive_dst),
-                        ) {
-                            Ok(n) => {
-                                app.push_toast(format!("Packed {n} item(s) into tar.gz."), false)
-                            }
-                            Err(e) => app.push_toast(e.to_string(), true),
+                        if secondary_button(ui, p, Some(Icon::Plus), "Create TAR.GZ").clicked() {
+                            let src = PathBuf::from(&app.utils_state.archive_src);
+                            let dst = PathBuf::from(&app.utils_state.archive_dst);
+                            spawn_file_job(&mut app.utils_state, "Creating TAR.GZ…", move || {
+                                FileUtilResult::ArchiveOp(
+                                    create_tar_gz_archive(&[src], &dst)
+                                        .map(|n| format!("Packed {n} item(s) into tar.gz."))
+                                        .map_err(|e| e.to_string()),
+                                )
+                            });
                         }
-                    }
-                    if secondary_button(ui, p, Some(Icon::Folder), "Extract TAR.GZ").clicked() {
-                        match extract_tar_gz_safe(
-                            &PathBuf::from(&app.utils_state.archive_src),
-                            &PathBuf::from(&app.utils_state.archive_dst),
-                        ) {
-                            Ok(n) => app.push_toast(format!("Extracted {n} file(s)."), false),
-                            Err(e) => app.push_toast(e.to_string(), true),
+                        if secondary_button(ui, p, Some(Icon::Folder), "Extract TAR.GZ").clicked() {
+                            let src = PathBuf::from(&app.utils_state.archive_src);
+                            let dst = PathBuf::from(&app.utils_state.archive_dst);
+                            spawn_file_job(
+                                &mut app.utils_state,
+                                "Extracting TAR.GZ…",
+                                move || {
+                                    FileUtilResult::ArchiveOp(
+                                        extract_tar_gz_safe(&src, &dst)
+                                            .map(|n| format!("Extracted {n} file(s)."))
+                                            .map_err(|e| e.to_string()),
+                                    )
+                                },
+                            );
                         }
-                    }
+                    });
                 });
                 let has_7z = app.utils_state.seven_z_available.unwrap_or(false);
                 ui.label(
@@ -442,32 +538,35 @@ pub fn render_file_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                 );
                 path_picker_row(ui, p, "Source:", &mut app.utils_state.sync_src, true);
                 path_picker_row(ui, p, "Target:", &mut app.utils_state.sync_dst, true);
-                ui.horizontal(|ui| {
-                    if secondary_button(ui, p, Some(Icon::Search), "Preview Sync").clicked() {
-                        match preview_folder_sync(
-                            &PathBuf::from(&app.utils_state.sync_src),
-                            &PathBuf::from(&app.utils_state.sync_dst),
-                        ) {
-                            Ok(plan) => app.utils_state.sync_plan = plan,
-                            Err(e) => app.push_toast(e.to_string(), true),
+                ui.add_enabled_ui(!file_busy, |ui| {
+                    ui.horizontal(|ui| {
+                        if secondary_button(ui, p, Some(Icon::Search), "Preview Sync").clicked() {
+                            let src = PathBuf::from(&app.utils_state.sync_src);
+                            let dst = PathBuf::from(&app.utils_state.sync_dst);
+                            spawn_file_job(
+                                &mut app.utils_state,
+                                "Calculating sync plan…",
+                                move || {
+                                    FileUtilResult::SyncPreview(
+                                        preview_folder_sync(&src, &dst).map_err(|e| e.to_string()),
+                                    )
+                                },
+                            );
                         }
-                    }
-                    if !app.utils_state.sync_plan.is_empty()
-                        && primary_button(ui, p, Some(Icon::Check), "Apply Sync").clicked()
-                    {
-                        match apply_folder_sync(
-                            &PathBuf::from(&app.utils_state.sync_src),
-                            &PathBuf::from(&app.utils_state.sync_dst),
-                            &app.utils_state.sync_plan,
-                            true,
-                        ) {
-                            Ok(n) => {
-                                app.push_toast(format!("Synced {n} file(s)."), false);
-                                app.utils_state.sync_plan.clear();
-                            }
-                            Err(e) => app.push_toast(e.to_string(), true),
+                        if !app.utils_state.sync_plan.is_empty()
+                            && primary_button(ui, p, Some(Icon::Check), "Apply Sync").clicked()
+                        {
+                            let src = PathBuf::from(&app.utils_state.sync_src);
+                            let dst = PathBuf::from(&app.utils_state.sync_dst);
+                            let plan = app.utils_state.sync_plan.clone();
+                            spawn_file_job(&mut app.utils_state, "Syncing folders…", move || {
+                                FileUtilResult::SyncApplied(
+                                    apply_folder_sync(&src, &dst, &plan, true)
+                                        .map_err(|e| e.to_string()),
+                                )
+                            });
                         }
-                    }
+                    });
                 });
                 for (rel, act) in app.utils_state.sync_plan.iter().take(100) {
                     ui.label(
@@ -479,6 +578,19 @@ pub fn render_file_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
             });
         }
     }
+}
+
+fn spawn_file_job(
+    state: &mut UtilitiesState,
+    label: &str,
+    work: impl FnOnce() -> FileUtilResult + Send + 'static,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.file_busy_label = Some(label.to_string());
+    state.file_rx = Some(rx);
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
 }
 
 // =========================================================================

@@ -10,6 +10,7 @@ use regex::Regex;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use uuid::Uuid;
 
 /// Result of inspecting a local folder for supported stacks, services, and actions.
@@ -341,24 +342,28 @@ fn detect_java_maven(
 }
 
 fn parse_maven_modules(xml: &str) -> Vec<String> {
-    let re = Regex::new(r"(?s)<module>\s*([^<]+?)\s*</module>").unwrap();
-    re.captures_iter(xml)
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)<module>\s*([^<]+?)\s*</module>").expect("valid regex"));
+    RE.captures_iter(xml)
         .filter_map(|c| c.get(1).map(|m| m.as_str().trim().to_string()))
         .filter(|m| !m.is_empty() && !m.contains(".."))
         .collect()
 }
 
 fn detect_spring_port(dir: &Path) -> Option<u16> {
+    static RE_PROPS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^\s*server\.port\s*[:=]\s*(\d{2,5})").expect("valid regex")
+    });
+    static RE_YAML: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^\s*port\s*:\s*(\d{2,5})").expect("valid regex"));
     let candidates = [
         dir.join("src/main/resources/application.properties"),
         dir.join("src/main/resources/application.yml"),
         dir.join("src/main/resources/application.yaml"),
     ];
-    let re_props = Regex::new(r"(?m)^\s*server\.port\s*[:=]\s*(\d{2,5})").unwrap();
-    let re_yaml = Regex::new(r"(?m)^\s*port\s*:\s*(\d{2,5})").unwrap();
     for path in candidates {
         if let Ok(text) = fs::read_to_string(&path) {
-            if let Some(c) = re_props.captures(&text)
+            if let Some(c) = RE_PROPS.captures(&text)
                 && let Ok(p) = c[1].parse::<u16>()
             {
                 return Some(p);
@@ -367,7 +372,7 @@ fn detect_spring_port(dir: &Path) -> Option<u16> {
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.starts_with('y'))
-                && let Some(c) = re_yaml.captures(&text)
+                && let Some(c) = RE_YAML.captures(&text)
                 && let Ok(p) = c[1].parse::<u16>()
             {
                 return Some(p);
@@ -489,8 +494,9 @@ fn detect_java_gradle(
 }
 
 fn parse_gradle_includes(settings_text: &str) -> Vec<String> {
-    let re = Regex::new(r#"include\s*\(?["']([^"']+)["']"#).unwrap();
-    re.captures_iter(settings_text)
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"include\s*\(?["']([^"']+)["']"#).expect("valid regex"));
+    RE.captures_iter(settings_text)
         .filter_map(|c| {
             c.get(1)
                 .map(|m| m.as_str().trim_start_matches(':').to_string())
@@ -724,8 +730,10 @@ fn collect_node_packages(root: &Path) -> Vec<PathBuf> {
 }
 
 fn extract_port_from_script(script: &str) -> Option<u16> {
-    let re = Regex::new(r"(?:--port|-p|--PORT|PORT=)\s*(\d{2,5})").unwrap();
-    re.captures(script)
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:--port|-p|--PORT|PORT=)\s*(\d{2,5})").expect("valid regex")
+    });
+    RE.captures(script)
         .and_then(|c| c.get(1))
         .and_then(|m| m.as_str().parse::<u16>().ok())
 }

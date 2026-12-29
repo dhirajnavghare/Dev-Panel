@@ -34,6 +34,12 @@ DevPanel gives developers a native, fast, local-first control center for running
 
 ## Quick Start
 
+### Download Prebuilt macOS App (Free Direct Distribution)
+- **Apple Silicon (M1–M4, macOS 13+):** [DevPanel-macos-arm64.dmg](https://github.com/dhirajnavghare/Dev-Panel/releases/latest/download/DevPanel-macos-arm64.dmg)
+- **Intel Mac (`x86_64`, macOS 13+):** [DevPanel-macos-x86_64.dmg](https://github.com/dhirajnavghare/Dev-Panel/releases/latest/download/DevPanel-macos-x86_64.dmg)
+
+See [docs/FREE_DISTRIBUTION_AND_UPDATES.md](docs/FREE_DISTRIBUTION_AND_UPDATES.md) for ad-hoc Gatekeeper opening instructions (**System Settings → Privacy & Security → Open Anyway**) and signed automatic updates.
+
 ### Build & Run from Source
 ```bash
 git clone https://github.com/dhirajnavghare/Dev-Panel.git

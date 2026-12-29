@@ -212,6 +212,7 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
             Icon::Command,
             "MCP Integration",
         ),
+        (SettingsSection::Updates, Icon::Refresh, "Updates"),
         (SettingsSection::Advanced, Icon::Wrench, "Advanced"),
         (SettingsSection::About, Icon::Heart, "About"),
     ];
@@ -300,6 +301,43 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                         form_row(
                             ui,
                             p,
+                            "Launch at login (SMAppService)",
+                            "Uses Apple's native Ventura+ Login Item API. Requires packaged DevPanel.app.",
+                            |ui| {
+                                let state = *app.cached_login_item.get_or_insert_with(
+                                    devpanel_core::macos_native::login_item_status,
+                                );
+                                let color = match state {
+                                    devpanel_core::macos_native::LoginItemState::Enabled => p.ok,
+                                    devpanel_core::macos_native::LoginItemState::RequiresApproval => p.warn,
+                                    _ => p.text_muted,
+                                };
+                                ui.horizontal(|ui| {
+                                    status_badge(ui, Icon::Clock, state.label(), color);
+                                    let is_on = state
+                                        == devpanel_core::macos_native::LoginItemState::Enabled;
+                                    let btn_lbl = if is_on { "Disable" } else { "Enable" };
+                                    if secondary_button(ui, p, None, btn_lbl).clicked() {
+                                        match devpanel_core::macos_native::set_login_item_enabled(
+                                            !is_on,
+                                        ) {
+                                            Ok(next) => {
+                                                app.cached_login_item = Some(next);
+                                                app.push_toast(
+                                                    format!("Launch at login: {}", next.label()),
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => app.push_toast(e.to_string(), true),
+                                        }
+                                    }
+                                });
+                            },
+                        );
+                        ui.separator();
+                        form_row(
+                            ui,
+                            p,
                             "First-run setup guide",
                             "Walk through onboarding again anytime.",
                             |ui| {
@@ -334,9 +372,9 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                                     p,
                                     &mut theme_val,
                                     &[
-                                        (ThemeMode::System, Icon::Cpu, "System"),
-                                        (ThemeMode::Light, Icon::Sparkle, "Light"),
-                                        (ThemeMode::Dark, Icon::Dot, "Dark"),
+                                        (ThemeMode::System, Icon::Monitor, "System"),
+                                        (ThemeMode::Light, Icon::Sun, "Light"),
+                                        (ThemeMode::Dark, Icon::Moon, "Dark"),
                                     ],
                                 ) {
                                     cfg.general.theme = theme_val;
@@ -381,7 +419,10 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                             });
                         }
                         for w in cfg.shortcuts.detect_conflicts() {
-                            ui.label(RichText::new(format!("⚠ {w}")).size(TEXT_META).color(p.warn));
+                            ui.horizontal(|ui| {
+                                draw_icon(ui, Icon::Alert, 13.0, p.warn);
+                                ui.label(RichText::new(w).size(TEXT_META).color(p.warn));
+                            });
                         }
                         ui.separator();
                         ui.label(RichText::new("Shortcut Reference").strong().size(TEXT_META));
@@ -607,6 +648,72 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                     });
                     ui.add_space(SPACE_MD);
                     card(p).show(ui, |ui| {
+                        section_header(
+                            ui,
+                            p,
+                            "macOS Keychain (com.devpanel.app)",
+                            Some("Store a backup copy of your MCP bearer token directly in your encrypted login Keychain via Security.framework."),
+                        );
+                        ui.add_space(SPACE_SM);
+                        ui.horizontal_wrapped(|ui| {
+                            match app.cached_keychain_mcp {
+                                Some(true) => {
+                                    status_badge(ui, Icon::Check, "Stored in Keychain", p.ok);
+                                }
+                                Some(false) => {
+                                    status_badge(ui, Icon::Ring, "Not Stored", p.text_muted);
+                                }
+                                None => {
+                                    status_badge(ui, Icon::Shield, "Not Checked", p.info);
+                                }
+                            }
+                            if secondary_button(ui, p, Some(Icon::Refresh), "Check Status")
+                                .clicked()
+                            {
+                                app.cached_keychain_mcp = Some(
+                                    devpanel_core::keychain::has_secret("mcp_bearer_token"),
+                                );
+                            }
+                            if primary_button(
+                                ui,
+                                p,
+                                Some(Icon::Shield),
+                                "Save MCP Token to Keychain",
+                            )
+                            .clicked()
+                            {
+                                match devpanel_core::keychain::store_secret(
+                                    "mcp_bearer_token",
+                                    &snap.mcp_token,
+                                ) {
+                                    Ok(()) => {
+                                        app.cached_keychain_mcp = Some(true);
+                                        app.push_toast(
+                                            "Saved MCP token to macOS Keychain (com.devpanel.app).",
+                                            false,
+                                        );
+                                    }
+                                    Err(e) => app.push_toast(e.to_string(), true),
+                                }
+                            }
+                            if app.cached_keychain_mcp == Some(true)
+                                && secondary_button(ui, p, Some(Icon::Trash), "Remove").clicked()
+                            {
+                                match devpanel_core::keychain::delete_secret("mcp_bearer_token") {
+                                    Ok(()) => {
+                                        app.cached_keychain_mcp = Some(false);
+                                        app.push_toast(
+                                            "Removed MCP token from macOS Keychain.",
+                                            false,
+                                        );
+                                    }
+                                    Err(e) => app.push_toast(e.to_string(), true),
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(SPACE_MD);
+                    card(p).show(ui, |ui| {
                         section_header(ui, p, "Active Protection Modules", None);
                         ui.add_space(SPACE_SM);
                         for m in &snap.modules {
@@ -750,6 +857,188 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                         });
                     });
                 }
+                SettingsSection::Updates => {
+                    card(p).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            section_header(
+                                ui,
+                                p,
+                                "Software Updates (GitHub Releases)",
+                                Some("Verified over HTTPS + strict Ed25519 signature + SHA-256 checksum. User data stays intact across upgrades."),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                status_badge(ui, Icon::Shield, &cfg.general.update_channel, p.info);
+                            });
+                        });
+                        ui.add_space(SPACE_SM);
+                        form_row(
+                            ui,
+                            p,
+                            "Current version",
+                            &format!(
+                                "v{} ({})",
+                                env!("CARGO_PKG_VERSION"),
+                                devpanel_core::updater::current_arch_key()
+                            ),
+                            |ui| {
+                                if app.update_state.checking || app.update_state.downloading {
+                                    ui.spinner();
+                                } else if primary_button(
+                                    ui,
+                                    p,
+                                    Some(Icon::Refresh),
+                                    "Check for Updates",
+                                )
+                                .clicked()
+                                {
+                                    app.start_update_check(false);
+                                }
+                            },
+                        );
+                        ui.separator();
+                        form_row(
+                            ui,
+                            p,
+                            "Automatically check on startup",
+                            "Read-only check against GitHub Releases when signing key is pinned (zero telemetry).",
+                            |ui| {
+                                changed |= ui
+                                    .checkbox(&mut cfg.general.auto_check_updates, "")
+                                    .changed();
+                            },
+                        );
+                        if !app.update_state.latest_status.is_empty() {
+                            ui.add_space(SPACE_SM);
+                            subtle_panel(p).show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(&app.update_state.latest_status)
+                                        .size(TEXT_BODY)
+                                        .color(if app.update_state.last_error.is_some() {
+                                            p.err
+                                        } else {
+                                            p.text_primary
+                                        }),
+                                );
+                                if let Some(ref err) = app.update_state.last_error {
+                                    ui.label(
+                                        RichText::new(err)
+                                            .size(TEXT_CAPTION)
+                                            .color(p.text_muted),
+                                    );
+                                }
+                            });
+                        }
+                        if app.update_state.downloading {
+                            ui.add_space(SPACE_SM);
+                            ui.add(
+                                egui::ProgressBar::new(app.update_state.progress)
+                                    .text(&app.update_state.progress_label)
+                                    .animate(true),
+                            );
+                        }
+                        if let Some(upd) = app.update_state.available.clone() {
+                            ui.add_space(SPACE_SM);
+                            subtle_panel(p).show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("Release Notes — v{}", upd.manifest.version))
+                                        .strong()
+                                        .size(TEXT_META),
+                                );
+                                egui::ScrollArea::vertical()
+                                    .max_height(130.0)
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(&upd.manifest.release_notes)
+                                                .size(TEXT_META)
+                                                .color(p.text_secondary),
+                                        );
+                                    });
+                                ui.add_space(SPACE_XS);
+                                ui.horizontal_wrapped(|ui| {
+                                    if let Some(staged) = app.update_state.staged.clone() {
+                                        if primary_button(
+                                            ui,
+                                            p,
+                                            Some(Icon::Restart),
+                                            "Install & Restart",
+                                        )
+                                        .clicked()
+                                        {
+                                            if let Some(target) =
+                                                devpanel_core::updater::current_app_bundle_path()
+                                            {
+                                                match devpanel_core::updater::spawn_bundle_swap_and_relaunch(
+                                                    &staged,
+                                                    &target,
+                                                    std::process::id(),
+                                                    true,
+                                                ) {
+                                                    Ok(()) => {
+                                                        let _ = app
+                                                            .engine
+                                                            .send(EngineCommand::QuitDetach);
+                                                    }
+                                                    Err(e) => app.push_toast(e.to_string(), true),
+                                                }
+                                            } else {
+                                                app.push_toast(
+                                                    "In-place install requires running from a packaged DevPanel.app bundle.",
+                                                    true,
+                                                );
+                                            }
+                                        }
+                                    } else if !app.update_state.downloading
+                                        && primary_button(
+                                            ui,
+                                            p,
+                                            Some(Icon::ArrowRight),
+                                            "Download & Verify",
+                                        )
+                                        .clicked()
+                                    {
+                                        app.start_update_download();
+                                    }
+                                    if secondary_button(
+                                        ui,
+                                        p,
+                                        Some(Icon::ExternalLink),
+                                        "View Release",
+                                    )
+                                    .clicked()
+                                        && let Err(e) = devpanel_core::macos_native::open_url(
+                                            &upd.manifest.release_url,
+                                        )
+                                    {
+                                        app.push_toast(e.to_string(), true);
+                                    }
+                                });
+                            });
+                        }
+                        ui.add_space(SPACE_SM);
+                        ui.horizontal_wrapped(|ui| {
+                            if secondary_button(
+                                ui,
+                                p,
+                                Some(Icon::ExternalLink),
+                                "Open GitHub Releases",
+                            )
+                            .clicked()
+                                && let Err(e) = devpanel_core::macos_native::open_url(
+                                    devpanel_core::updater::DEFAULT_RELEASES_PAGE,
+                                )
+                            {
+                                app.push_toast(e.to_string(), true);
+                            }
+                            if app.update_state.last_error.is_some()
+                                && !app.update_state.checking
+                                && secondary_button(ui, p, Some(Icon::Refresh), "Retry Check")
+                                    .clicked()
+                            {
+                                app.start_update_check(false);
+                            }
+                        });
+                    });
+                }
                 SettingsSection::Advanced => {
                     card(p).show(ui, |ui| {
                         section_header(
@@ -812,8 +1101,11 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                         ui.horizontal(|ui| {
                             if secondary_button(ui, p, Some(Icon::Folder), "Open Config Folder")
                                 .clicked()
+                                && let Err(e) = devpanel_core::macos_native::open_with_default(
+                                    &snap.paths.config_dir,
+                                )
                             {
-                                let _ = open::that(&snap.paths.config_dir);
+                                app.push_toast(e.to_string(), true);
                             }
                             if secondary_button(ui, p, Some(Icon::Refresh), "Reload TOML").clicked()
                             {

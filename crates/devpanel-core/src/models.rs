@@ -111,6 +111,14 @@ pub struct GeneralSettings {
     pub preferred_editor: Option<String>,
     #[serde(default)]
     pub onboarding_completed: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,
+}
+
+fn default_update_channel() -> String {
+    "stable".to_string()
 }
 
 fn default_theme() -> ThemeMode {
@@ -129,6 +137,8 @@ impl Default for GeneralSettings {
             preferred_shell: None,
             preferred_editor: None,
             onboarding_completed: false,
+            auto_check_updates: true,
+            update_channel: default_update_channel(),
         }
     }
 }

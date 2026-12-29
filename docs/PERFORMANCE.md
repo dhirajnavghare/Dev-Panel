@@ -16,12 +16,19 @@ Last measured: 2026-12-29 on macOS 27.3.1 (`arm64`, Apple Silicon, 10 cores, 24 
 
 ## Live Packaged App Measurements (`dist/DevPanel.app`, Release `arm64`)
 
-| Metric | Measured Value | Notes |
-|---|---|---|
-| Cold startup to UDS ready | `1534.3 ms` | Includes login-shell `PATH` capture, Node/Java scan, Docker `/_ping`, `launchctl list`, `libproc` port scan, and `0600` UDS bind |
-| Idle RSS memory | `97.3 MB` | Native Metal/`wgpu` GUI window + menu bar status item + Tokio runtime (no Chromium/Electron) |
-| Release `DevPanel` binary size | `19 MB` | Unstripped optimized Release build |
-| Release `devpanel-mcp` binary size | `11 MB` | Unstripped optimized Release build |
+### Before vs After Apple Silicon Optimization (2026-12-29)
+
+| Metric | Before (Unoptimized Release) | After (`thin` LTO + `codegen-units=1` + `strip` + Adaptive 1 Hz Idle) | Change |
+|---|---:|---:|---:|
+| `DevPanel` binary size | `23,189,584 B` (`22.12 MB`) | `17,417,600 B` (`16.61 MB`) | **`-24.9%`** |
+| `devpanel-mcp` binary size | `12,060,112 B` (`11.50 MB`) | `7,511,472 B` (`7.16 MB`) | **`-37.7%`** |
+| `DevPanel-0.1.0-macos-arm64.dmg` | — | `11,756,746 B` (`11.21 MB`) | Compressed `UDZO` (`zlib-level=9`) |
+| Cold startup to UDS ready (warm cache) | `218.0 ms` | `113.7 ms` (dark) / `146.9 ms` (light) | **`-32.6%` to `-47.8%`** |
+| Idle RSS memory | `119.9 MB` | `116.6 – 116.9 MB` | **`-3.0 MB`** |
+| Settled idle CPU (adaptive 1 Hz) | — | `0.0% – 0.1%` | Verified via `ps` |
+| App `stderr` bytes | `0` | `0` | Clean startup & exit |
+
+*(Earlier cold-cache startup baseline prior to optimizations: `1534.3 ms` including first login-shell capture and uncached disk reads; `97.3 MB` initial window RSS before expanding into the 15-module Control Center.)*
 
 ## Key Optimizations Applied
 

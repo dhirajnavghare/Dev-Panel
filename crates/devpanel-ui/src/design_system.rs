@@ -70,6 +70,16 @@ pub enum Icon {
     ArrowLeft,
     ArrowRight,
     ArrowUp,
+    File,
+    Apps,
+    HardDrive,
+    Terminal,
+    Sliders,
+    Star,
+    Sun,
+    Moon,
+    Monitor,
+    ChevronRight,
 }
 
 /// Paints a crisp geometric vector icon inside `rect` using `color`.
@@ -95,31 +105,109 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
                 painter.rect_stroke(cr, 2.5, stroke, StrokeKind::Inside);
             }
         }
-        Icon::Projects | Icon::Folder => {
-            let body = Rect::from_center_size(pos2(c.x, c.y + s * 0.05), vec2(s * 0.72, s * 0.50));
-            painter.rect_stroke(body, 2.5, stroke, StrokeKind::Inside);
+        Icon::Projects => {
+            // Code/package window representing a software project.
+            let bx = Rect::from_center_size(c, vec2(s * 0.74, s * 0.62));
+            painter.rect_stroke(bx, 2.5, stroke, StrokeKind::Inside);
             painter.line_segment(
                 [
-                    pos2(body.left() + 1.0, body.top()),
-                    pos2(body.left() + s * 0.28, body.top()),
+                    pos2(bx.left() + 1.0, bx.top() + s * 0.17),
+                    pos2(bx.right() - 1.0, bx.top() + s * 0.17),
+                ],
+                stroke,
+            );
+            // Distinct `< >` brackets centered in lower pane.
+            let cy = c.y + s * 0.08;
+            painter.line_segment(
+                [
+                    pos2(c.x - s * 0.09, cy - s * 0.11),
+                    pos2(c.x - s * 0.21, cy),
                 ],
                 stroke,
             );
             painter.line_segment(
                 [
-                    pos2(body.left() + s * 0.08, body.top() - s * 0.10),
-                    pos2(body.left() + s * 0.32, body.top() - s * 0.10),
+                    pos2(c.x - s * 0.21, cy),
+                    pos2(c.x - s * 0.09, cy + s * 0.11),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x + s * 0.09, cy - s * 0.11),
+                    pos2(c.x + s * 0.21, cy),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x + s * 0.21, cy),
+                    pos2(c.x + s * 0.09, cy + s * 0.11),
                 ],
                 stroke,
             );
         }
-        Icon::Services | Icon::Layers => {
+        Icon::Folder => {
+            // Single closed macOS folder silhouette (zero floating tab segments).
+            let pts = [
+                pos2(c.x - s * 0.36, c.y + s * 0.26),
+                pos2(c.x - s * 0.36, c.y - s * 0.24),
+                pos2(c.x - s * 0.09, c.y - s * 0.24),
+                pos2(c.x, c.y - s * 0.13),
+                pos2(c.x + s * 0.36, c.y - s * 0.13),
+                pos2(c.x + s * 0.36, c.y + s * 0.26),
+            ];
+            for i in 0..pts.len() {
+                painter.line_segment([pts[i], pts[(i + 1) % pts.len()]], stroke);
+            }
+        }
+        Icon::Services => {
             for dy in [-s * 0.22, 0.0, s * 0.22] {
                 painter.line_segment([pos2(c.x - r, c.y + dy), pos2(c.x + r, c.y + dy)], stroke);
             }
-            painter.circle_filled(pos2(c.x - r * 0.55, c.y - s * 0.22), s * 0.07, color);
-            painter.circle_filled(pos2(c.x + r * 0.35, c.y), s * 0.07, color);
-            painter.circle_filled(pos2(c.x - r * 0.15, c.y + s * 0.22), s * 0.07, color);
+            painter.circle_filled(pos2(c.x - r * 0.55, c.y - s * 0.22), s * 0.075, color);
+            painter.circle_filled(pos2(c.x + r * 0.35, c.y), s * 0.075, color);
+            painter.circle_filled(pos2(c.x - r * 0.15, c.y + s * 0.22), s * 0.075, color);
+        }
+        Icon::Layers => {
+            // Stacked workspace diamond sheets.
+            let top = [
+                pos2(c.x, c.y - s * 0.32),
+                pos2(c.x + s * 0.34, c.y - s * 0.12),
+                pos2(c.x, c.y + s * 0.06),
+                pos2(c.x - s * 0.34, c.y - s * 0.12),
+            ];
+            for i in 0..4 {
+                painter.line_segment([top[i], top[(i + 1) % 4]], stroke);
+            }
+            painter.line_segment(
+                [
+                    pos2(c.x - s * 0.34, c.y + s * 0.05),
+                    pos2(c.x, c.y + s * 0.23),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x, c.y + s * 0.23),
+                    pos2(c.x + s * 0.34, c.y + s * 0.05),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x - s * 0.34, c.y + s * 0.19),
+                    pos2(c.x, c.y + s * 0.36),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x, c.y + s * 0.36),
+                    pos2(c.x + s * 0.34, c.y + s * 0.19),
+                ],
+                stroke,
+            );
         }
         Icon::Ports => {
             painter.circle_stroke(c, r, stroke);
@@ -238,6 +326,23 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             );
         }
         Icon::Logs => {
+            // Clean stacked log lines.
+            for (dy, len) in [
+                (-s * 0.22, 0.68),
+                (-s * 0.07, 0.50),
+                (s * 0.08, 0.62),
+                (s * 0.23, 0.40),
+            ] {
+                painter.line_segment(
+                    [
+                        pos2(c.x - s * 0.34, c.y + dy),
+                        pos2(c.x - s * 0.34 + s * len, c.y + dy),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        Icon::Terminal => {
             let frame = Rect::from_center_size(c, vec2(s * 0.72, s * 0.62));
             painter.rect_stroke(frame, 2.5, stroke, StrokeKind::Inside);
             painter.line_segment(
@@ -348,14 +453,22 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             );
         }
         Icon::Heart => {
-            painter.circle_filled(pos2(c.x - s * 0.15, c.y - s * 0.08), s * 0.17, color);
-            painter.circle_filled(pos2(c.x + s * 0.15, c.y - s * 0.08), s * 0.17, color);
-            let tri = vec![
-                pos2(c.x - s * 0.31, c.y - s * 0.02),
-                pos2(c.x + s * 0.31, c.y - s * 0.02),
-                pos2(c.x, c.y + s * 0.32),
+            // Crisp outline heart matching the rest of the stroke icon family.
+            let pts = [
+                pos2(c.x, c.y + s * 0.30),
+                pos2(c.x - s * 0.30, c.y + s * 0.01),
+                pos2(c.x - s * 0.32, c.y - s * 0.16),
+                pos2(c.x - s * 0.20, c.y - s * 0.28),
+                pos2(c.x - s * 0.08, c.y - s * 0.24),
+                pos2(c.x, c.y - s * 0.12),
+                pos2(c.x + s * 0.08, c.y - s * 0.24),
+                pos2(c.x + s * 0.20, c.y - s * 0.28),
+                pos2(c.x + s * 0.32, c.y - s * 0.16),
+                pos2(c.x + s * 0.30, c.y + s * 0.01),
             ];
-            painter.add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
+            for i in 0..pts.len() {
+                painter.line_segment([pts[i], pts[(i + 1) % pts.len()]], stroke);
+            }
         }
         Icon::Clock => {
             painter.circle_stroke(c, r, stroke);
@@ -425,20 +538,17 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             );
         }
         Icon::Edit => {
-            painter.line_segment(
-                [
-                    pos2(c.x - r * 0.75, c.y + r * 0.75),
-                    pos2(c.x + r * 0.65, c.y - r * 0.65),
-                ],
-                Stroke::new((s * 0.16).clamp(1.8, 2.6), color),
-            );
-            painter.line_segment(
-                [
-                    pos2(c.x - r * 0.85, c.y + r * 0.85),
-                    pos2(c.x - r * 0.35, c.y + r * 0.75),
-                ],
-                stroke,
-            );
+            // Crisp diagonal pencil outline with nib.
+            let pts = [
+                pos2(c.x - s * 0.30, c.y + s * 0.30),
+                pos2(c.x - s * 0.26, c.y + s * 0.10),
+                pos2(c.x + s * 0.16, c.y - s * 0.32),
+                pos2(c.x + s * 0.32, c.y - s * 0.16),
+                pos2(c.x - s * 0.10, c.y + s * 0.26),
+            ];
+            for i in 0..pts.len() {
+                painter.line_segment([pts[i], pts[(i + 1) % pts.len()]], stroke);
+            }
         }
         Icon::Close => {
             painter.line_segment(
@@ -529,6 +639,142 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             for i in 0..pts.len() {
                 painter.line_segment([pts[i], pts[(i + 1) % pts.len()]], stroke);
             }
+        }
+        Icon::File => {
+            // Document outline with folded top-right corner.
+            let pts = [
+                pos2(c.x - s * 0.26, c.y - s * 0.34),
+                pos2(c.x + s * 0.08, c.y - s * 0.34),
+                pos2(c.x + s * 0.26, c.y - s * 0.16),
+                pos2(c.x + s * 0.26, c.y + s * 0.34),
+                pos2(c.x - s * 0.26, c.y + s * 0.34),
+            ];
+            for i in 0..pts.len() {
+                painter.line_segment([pts[i], pts[(i + 1) % pts.len()]], stroke);
+            }
+            painter.line_segment(
+                [
+                    pos2(c.x + s * 0.08, c.y - s * 0.34),
+                    pos2(c.x + s * 0.08, c.y - s * 0.16),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x + s * 0.08, c.y - s * 0.16),
+                    pos2(c.x + s * 0.26, c.y - s * 0.16),
+                ],
+                stroke,
+            );
+        }
+        Icon::Apps => {
+            // 3x3 rounded app-grid launcher icon (distinct from Overview 2x2).
+            let dot_r = (s * 0.075).max(1.2);
+            let step = s * 0.24;
+            for gx in [-1.0_f32, 0.0, 1.0] {
+                for gy in [-1.0_f32, 0.0, 1.0] {
+                    painter.circle_filled(pos2(c.x + gx * step, c.y + gy * step), dot_r, color);
+                }
+            }
+        }
+        Icon::HardDrive => {
+            let body = Rect::from_center_size(c, vec2(s * 0.72, s * 0.44));
+            painter.rect_stroke(body, 2.5, stroke, StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    pos2(body.left() + s * 0.10, c.y + s * 0.05),
+                    pos2(body.right() - s * 0.26, c.y + s * 0.05),
+                ],
+                stroke,
+            );
+            painter.circle_filled(
+                pos2(body.right() - s * 0.12, c.y + s * 0.05),
+                s * 0.055,
+                color,
+            );
+        }
+        Icon::Sliders => {
+            for (dy, knob_x) in [(-s * 0.22, -0.14), (0.0, 0.16), (s * 0.22, -0.04)] {
+                painter.line_segment([pos2(c.x - r, c.y + dy), pos2(c.x + r, c.y + dy)], stroke);
+                painter.circle_filled(pos2(c.x + s * knob_x, c.y + dy), s * 0.085, color);
+            }
+        }
+        Icon::Star => {
+            let mut pts = Vec::with_capacity(10);
+            for i in 0..10 {
+                let a = -std::f32::consts::FRAC_PI_2 + i as f32 * (TAU / 10.0);
+                let rad = if i % 2 == 0 { s * 0.36 } else { s * 0.16 };
+                pts.push(pos2(c.x + a.cos() * rad, c.y + a.sin() * rad));
+            }
+            for i in 0..10 {
+                painter.line_segment([pts[i], pts[(i + 1) % 10]], stroke);
+            }
+        }
+        Icon::Sun => {
+            painter.circle_stroke(c, s * 0.17, stroke);
+            for i in 0..8 {
+                let a = i as f32 * (TAU / 8.0);
+                painter.line_segment(
+                    [
+                        pos2(c.x + a.cos() * s * 0.27, c.y + a.sin() * s * 0.27),
+                        pos2(c.x + a.cos() * s * 0.38, c.y + a.sin() * s * 0.38),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        Icon::Moon => {
+            let steps = 14;
+            let pts: Vec<_> = (0..=steps)
+                .map(|i| {
+                    let t = i as f32 / steps as f32;
+                    let a = 0.65 + t * (TAU * 0.68);
+                    pos2(c.x + a.cos() * s * 0.31, c.y + a.sin() * s * 0.31)
+                })
+                .collect();
+            for w in pts.windows(2) {
+                painter.line_segment([w[0], w[1]], stroke);
+            }
+            if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+                let mid = pos2(c.x + s * 0.06, c.y - s * 0.04);
+                painter.line_segment([last, mid], stroke);
+                painter.line_segment([mid, first], stroke);
+            }
+        }
+        Icon::Monitor => {
+            let screen =
+                Rect::from_center_size(pos2(c.x, c.y - s * 0.07), vec2(s * 0.72, s * 0.48));
+            painter.rect_stroke(screen, 2.0, stroke, StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    pos2(c.x, screen.bottom()),
+                    pos2(c.x, screen.bottom() + s * 0.14),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x - s * 0.20, screen.bottom() + s * 0.14),
+                    pos2(c.x + s * 0.20, screen.bottom() + s * 0.14),
+                ],
+                stroke,
+            );
+        }
+        Icon::ChevronRight => {
+            painter.line_segment(
+                [
+                    pos2(c.x - s * 0.12, c.y - s * 0.24),
+                    pos2(c.x + s * 0.14, c.y),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x + s * 0.14, c.y),
+                    pos2(c.x - s * 0.12, c.y + s * 0.24),
+                ],
+                stroke,
+            );
         }
     }
 }
@@ -1316,6 +1562,67 @@ mod tests {
                 }
             }
             assert!(contrast_ratio(Color32::WHITE, p.accent_fill) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn all_vector_icons_paint_non_empty_geometry() {
+        let icons = [
+            Icon::Overview,
+            Icon::Projects,
+            Icon::Services,
+            Icon::Ports,
+            Icon::Activity,
+            Icon::Settings,
+            Icon::Search,
+            Icon::Plus,
+            Icon::Play,
+            Icon::Stop,
+            Icon::Restart,
+            Icon::ExternalLink,
+            Icon::Logs,
+            Icon::Check,
+            Icon::Alert,
+            Icon::Shield,
+            Icon::Folder,
+            Icon::Copy,
+            Icon::Refresh,
+            Icon::Command,
+            Icon::QrCode,
+            Icon::Heart,
+            Icon::Clock,
+            Icon::Cpu,
+            Icon::Wrench,
+            Icon::Trash,
+            Icon::Edit,
+            Icon::Close,
+            Icon::Pause,
+            Icon::Dot,
+            Icon::Ring,
+            Icon::Info,
+            Icon::Sparkle,
+            Icon::Layers,
+            Icon::ArrowLeft,
+            Icon::ArrowRight,
+            Icon::ArrowUp,
+            Icon::File,
+            Icon::Apps,
+            Icon::HardDrive,
+            Icon::Terminal,
+            Icon::Sliders,
+            Icon::Star,
+            Icon::Sun,
+            Icon::Moon,
+            Icon::Monitor,
+            Icon::ChevronRight,
+        ];
+        let ctx = egui::Context::default();
+        for ic in icons {
+            let full = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(16.0, 16.0));
+                paint_icon(ui.painter(), rect, ic, Color32::WHITE);
+            });
+            assert!(!full.shapes.is_empty(), "icon {ic:?} painted zero shapes");
         }
     }
 }

@@ -39,9 +39,9 @@ impl GlobalHotkeyBridge {
                     Ok(()) => {
                         id_to_action.insert(hk.id(), action);
                     }
-                    Err(e) => {
+                    Err(_) => {
                         warnings.push(format!(
-                            "Could not register global shortcut '{raw}' for {}: {e}",
+                            "Shortcut '{raw}' for {} is already used by another app. Change it in Settings → Shortcuts.",
                             action.display_name()
                         ));
                     }

@@ -147,16 +147,23 @@ pub fn apply_theme(ctx: &egui::Context, p: &Palette) {
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text_secondary);
     visuals.widgets.inactive.bg_fill = p.bg_elevated;
+    visuals.widgets.inactive.weak_bg_fill = p.bg_elevated;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text_primary);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(RADIUS_SM);
-    visuals.widgets.hovered.bg_fill = if p.dark {
+    let hover_fill = if p.dark {
         Color32::from_rgb(48, 55, 68)
     } else {
         Color32::from_rgb(228, 232, 240)
     };
+    visuals.widgets.hovered.bg_fill = hover_fill;
+    visuals.widgets.hovered.weak_bg_fill = hover_fill;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.border_strong);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text_primary);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(RADIUS_SM);
-    visuals.widgets.active.bg_fill = p.accent;
+    visuals.widgets.active.bg_fill = p.accent_fill;
+    visuals.widgets.active.weak_bg_fill = p.accent_fill;
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
     visuals.widgets.active.corner_radius = CornerRadius::same(RADIUS_SM);
     visuals.selection.bg_fill = p.accent_soft;
     visuals.selection.stroke = Stroke::new(1.0, p.accent);
@@ -174,7 +181,13 @@ pub fn apply_theme(ctx: &egui::Context, p: &Palette) {
         spread: 0,
         color: Color32::from_black_alpha(if p.dark { 140 } else { 44 }),
     };
-    ctx.set_visuals(visuals);
+    let egui_theme = if p.dark {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    };
+    ctx.set_theme(egui_theme);
+    ctx.set_visuals_of(egui_theme, visuals);
     ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if p.dark {
         egui::SystemTheme::Dark
     } else {

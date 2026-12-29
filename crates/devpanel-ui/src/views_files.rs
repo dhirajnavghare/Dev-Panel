@@ -54,6 +54,7 @@ pub struct FileExplorerState {
     pub folder_sizes: std::collections::BTreeMap<PathBuf, (u64, usize)>,
     pub ides: Vec<IdeCandidate>,
     pub open_with_apps: Vec<IdeCandidate>,
+    pub open_with_rx: Option<Receiver<Vec<IdeCandidate>>>,
     pub show_open_with_for: Option<PathBuf>,
     pub dirty: bool,
 }
@@ -90,6 +91,7 @@ impl Default for FileExplorerState {
             folder_sizes: std::collections::BTreeMap::new(),
             ides: detect_installed_ides(),
             open_with_apps: Vec::new(),
+            open_with_rx: None,
             show_open_with_for: None,
             dirty: true,
         }
@@ -150,6 +152,12 @@ impl FileExplorerState {
             self.folder_sizes.insert(path, (bytes, files));
             self.size_rx = None;
             self.size_cancel = None;
+        }
+        if let Some(ref rx) = self.open_with_rx
+            && let Ok(apps) = rx.try_recv()
+        {
+            self.open_with_apps = apps;
+            self.open_with_rx = None;
         }
     }
 
@@ -213,13 +221,24 @@ pub fn render_file_explorer(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("/");
             let active = i == app.explorer.active_tab;
-            if ui.selectable_label(active, format!("📁 {label}")).clicked() {
+            let tab_resp = ui
+                .horizontal(|ui| {
+                    draw_icon(
+                        ui,
+                        Icon::Folder,
+                        13.0,
+                        if active { p.accent } else { p.text_muted },
+                    );
+                    ui.selectable_label(active, label)
+                })
+                .inner;
+            if tab_resp.clicked() {
                 app.explorer.active_tab = i;
                 app.explorer.path_input = tab.current_dir.to_string_lossy().into_owned();
                 app.explorer.dirty = true;
             }
             if app.explorer.tabs.len() > 1
-                && ui.small_button("×").on_hover_text("Close tab").clicked()
+                && icon_button(ui, p, Icon::Close, "Close tab", None).clicked()
             {
                 close_idx = Some(i);
             }
@@ -371,7 +390,7 @@ pub fn render_file_explorer(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
             let cur = app.explorer.current_dir();
             for (i, (label, path)) in breadcrumbs(&cur).into_iter().enumerate() {
                 if i > 0 {
-                    ui.label(RichText::new("›").color(p.text_muted));
+                    draw_icon(ui, Icon::ChevronRight, 11.0, p.text_muted);
                 }
                 if ui.small_button(label).clicked() {
                     app.explorer.navigate_to(path.clone());
@@ -544,7 +563,7 @@ pub fn render_file_explorer(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
             );
             for fav in &fav_dirs {
                 let name = fav.file_name().and_then(|n| n.to_str()).unwrap_or("/");
-                if ui.small_button(format!("★ {name}")).clicked() {
+                if secondary_button(ui, p, Some(Icon::Star), name).clicked() {
                     app.explorer.navigate_to(fav.clone());
                 }
             }
@@ -664,9 +683,14 @@ pub fn render_file_explorer(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
 
     // --- Open With Dialog ---
     if let Some(target) = app.explorer.show_open_with_for.clone() {
-        if app.explorer.open_with_apps.is_empty() {
-            app.explorer.open_with_apps = discover_open_with_apps();
+        if app.explorer.open_with_apps.is_empty() && app.explorer.open_with_rx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(discover_open_with_apps());
+            });
+            app.explorer.open_with_rx = Some(rx);
         }
+        let loading_apps = app.explorer.open_with_rx.is_some();
         let apps = app.explorer.open_with_apps.clone();
         egui::Window::new("Open With…")
             .collapsible(false)
@@ -677,6 +701,12 @@ pub fn render_file_explorer(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                     RichText::new(target.file_name().unwrap_or_default().to_string_lossy())
                         .strong(),
                 );
+                if loading_apps {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Discovering installed apps…");
+                    });
+                }
                 egui::ScrollArea::vertical()
                     .max_height(280.0)
                     .show(ui, |ui| {
@@ -736,7 +766,7 @@ fn render_pane_list(
                                     if entry.is_dir {
                                         Icon::Folder
                                     } else {
-                                        Icon::Logs
+                                        Icon::File
                                     },
                                     24.0,
                                     if selected {
@@ -784,7 +814,7 @@ fn render_pane_list(
                                     if entry.is_dir {
                                         Icon::Folder
                                     } else {
-                                        Icon::Logs
+                                        Icon::File
                                     },
                                     14.0,
                                     if entry.is_dir { p.info } else { p.text_muted },
@@ -832,6 +862,95 @@ fn render_pane_list(
                         if row_resp.double_clicked() {
                             open_or_enter(app, entry);
                         }
+                        row_resp.context_menu(|ui| {
+                            if ui.button("Open").clicked() {
+                                open_or_enter(app, entry);
+                                ui.close();
+                            }
+                            if ui.button("Open With…").clicked() {
+                                app.explorer.show_open_with_for = Some(entry.path.clone());
+                                ui.close();
+                            }
+                            if ui.button("Quick Look").clicked() {
+                                if let Err(e) = open_quick_look(&entry.path) {
+                                    app.push_toast(e.to_string(), true);
+                                }
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Reveal in Finder").clicked() {
+                                if let Err(e) = reveal_in_finder(&entry.path) {
+                                    app.push_toast(e.to_string(), true);
+                                }
+                                ui.close();
+                            }
+                            if ui.button("Open in Terminal").clicked() {
+                                if let Err(e) = open_in_terminal(&entry.path) {
+                                    app.push_toast(e.to_string(), true);
+                                }
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Copy Absolute Path").clicked() {
+                                let s = format_path(
+                                    &entry.path,
+                                    PathCopyFormat::AbsoluteFile,
+                                    _project_root,
+                                );
+                                app.copy_with_feedback(
+                                    ui.ctx(),
+                                    "exp_ctx_abs",
+                                    s,
+                                    "Copied absolute path.",
+                                );
+                                ui.close();
+                            }
+                            if ui.button("Copy Filename").clicked() {
+                                let s = format_path(
+                                    &entry.path,
+                                    PathCopyFormat::FileName,
+                                    _project_root,
+                                );
+                                app.copy_with_feedback(
+                                    ui.ctx(),
+                                    "exp_ctx_name",
+                                    s,
+                                    "Copied filename.",
+                                );
+                                ui.close();
+                            }
+                            if ui.button("Copy Relative Path").clicked() {
+                                let s = format_path(
+                                    &entry.path,
+                                    PathCopyFormat::RelativeToProject,
+                                    _project_root,
+                                );
+                                app.copy_with_feedback(
+                                    ui.ctx(),
+                                    "exp_ctx_rel",
+                                    s,
+                                    "Copied relative path.",
+                                );
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Rename…").clicked() {
+                                app.explorer.rename_target = Some(entry.path.clone());
+                                app.explorer.rename_input = entry.name.clone();
+                                ui.close();
+                            }
+                            if ui.button("Duplicate").clicked() {
+                                match duplicate_item(&entry.path) {
+                                    Ok(_) => app.explorer.dirty = true,
+                                    Err(e) => app.push_toast(e.to_string(), true),
+                                }
+                                ui.close();
+                            }
+                            if ui.button("Move to Trash…").clicked() {
+                                app.explorer.confirm_trash = Some(vec![entry.path.clone()]);
+                                ui.close();
+                            }
+                        });
                     }
                 });
         }
@@ -847,7 +966,9 @@ fn render_secondary_pane(
     card(p).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Pane 2").strong().size(TEXT_META));
-            if ui.small_button("↑").clicked() && app.explorer.secondary_tab.go_parent() {
+            if icon_button(ui, p, Icon::ArrowUp, "Go to parent folder", None).clicked()
+                && app.explorer.secondary_tab.go_parent()
+            {
                 app.explorer.secondary_path_input = app
                     .explorer
                     .secondary_tab
@@ -874,10 +995,21 @@ fn render_secondary_pane(
             .max_height(350.0)
             .show(ui, |ui| {
                 for entry in entries {
-                    let resp = ui.selectable_label(
-                        false,
-                        format!("{} {}", if entry.is_dir { "📁" } else { "📄" }, entry.name),
-                    );
+                    let resp = ui
+                        .horizontal(|ui| {
+                            draw_icon(
+                                ui,
+                                if entry.is_dir {
+                                    Icon::Folder
+                                } else {
+                                    Icon::File
+                                },
+                                13.0,
+                                if entry.is_dir { p.info } else { p.text_muted },
+                            );
+                            ui.selectable_label(false, &entry.name)
+                        })
+                        .inner;
                     if resp.double_clicked() && entry.is_dir {
                         app.explorer.secondary_tab.navigate(entry.path.clone());
                         app.explorer.secondary_path_input =
@@ -941,7 +1073,7 @@ fn render_inspector(
             {
                 app.push_toast(e.to_string(), true);
             }
-            if secondary_button(ui, p, Some(Icon::Logs), "Open in Terminal").clicked()
+            if secondary_button(ui, p, Some(Icon::Terminal), "Open in Terminal").clicked()
                 && let Err(e) = open_in_terminal(&info.path)
             {
                 app.push_toast(e.to_string(), true);

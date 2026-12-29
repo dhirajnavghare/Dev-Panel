@@ -353,7 +353,7 @@ pub fn render_overview(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                 ui.horizontal(|ui| {
                     section_header(ui, p, "Projects", Some("Recently updated"));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("View All →").clicked() {
+                        if secondary_button(ui, p, Some(Icon::ArrowRight), "View All").clicked() {
                             app.active_view = NavView::Projects;
                         }
                     });
@@ -485,7 +485,7 @@ pub fn render_overview(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                             );
                             for fav in snap.config.favorite_dirs.iter().take(5) {
                                 let name = fav.file_name().unwrap_or_default().to_string_lossy();
-                                if ui.small_button(format!("★ {name}")).clicked() {
+                                if secondary_button(ui, p, Some(Icon::Star), &name).clicked() {
                                     app.explorer.navigate_to(fav.clone());
                                     app.active_view = NavView::Files;
                                 }
@@ -498,7 +498,8 @@ pub fn render_overview(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                     ui.horizontal(|ui| {
                         section_header(ui, p, "Recent Activity", None);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("See All →").clicked() {
+                            if secondary_button(ui, p, Some(Icon::ArrowRight), "See All").clicked()
+                            {
                                 app.active_view = NavView::Activity;
                                 app.activity_tab = crate::app::ActivityTab::Events;
                             }
@@ -765,15 +766,18 @@ fn render_projects_workspace(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                         project_id: project.id.clone(),
                     });
                 }
-                if icon_button(ui, p, Icon::Logs, "Open Terminal here", None).clicked() {
+                if icon_button(ui, p, Icon::Terminal, "Open Terminal here", None).clicked() {
                     let _ = devpanel_core::macos_native::open_in_terminal(&project.root_path);
                 }
                 if icon_button(ui, p, Icon::Folder, "Browse in File Explorer", None).clicked() {
                     app.explorer.navigate_to(project.root_path.clone());
                     app.active_view = NavView::Files;
                 }
-                if icon_button(ui, p, Icon::ExternalLink, "Open folder in Finder", None).clicked() {
-                    let _ = open::that(&project.root_path);
+                if icon_button(ui, p, Icon::ExternalLink, "Open folder in Finder", None).clicked()
+                    && let Err(e) =
+                        devpanel_core::macos_native::open_with_default(&project.root_path)
+                {
+                    app.push_toast(e.to_string(), true);
                 }
                 if secondary_button(ui, p, Some(Icon::Plus), "Add Service").clicked() {
                     app.service_editor = Some(ServiceEditorState {
@@ -1092,7 +1096,7 @@ pub fn render_service_row(
     let (badge_icon, badge_label, badge_color) = lifecycle_badge_info(&st.lifecycle, p);
     let unapproved = !svc.approval.approved;
 
-    card(p).show(ui, |ui| {
+    let row_card = card(p).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -1241,8 +1245,9 @@ pub fn render_service_row(
                 if let Some(url) = st.active_url.clone().or_else(|| svc.browser_url())
                     && icon_button(ui, p, Icon::ExternalLink, &format!("Open {url}"), Some(p.info))
                         .clicked()
+                    && let Err(e) = devpanel_core::macos_native::open_url(&url)
                 {
-                    let _ = open::that(&url);
+                    app.push_toast(e.to_string(), true);
                 }
                 if st.lifecycle.is_active() {
                     if icon_button(ui, p, Icon::Restart, "Restart service", None).clicked() {
@@ -1307,6 +1312,66 @@ pub fn render_service_row(
                 Some(err),
                 &svc.id,
             );
+        }
+    });
+    row_card.response.context_menu(|ui| {
+        if st.lifecycle.is_active() {
+            if ui.button("Restart Service").clicked() {
+                let _ = app.engine.send(EngineCommand::RestartService {
+                    service_id: svc.id.clone(),
+                });
+                ui.close();
+            }
+            if ui.button("Stop Service").clicked() {
+                let _ = app.engine.send(EngineCommand::StopService {
+                    service_id: svc.id.clone(),
+                });
+                ui.close();
+            }
+        } else if unapproved {
+            if ui.button("Review & Approve").clicked() {
+                let _ = app.engine.send(EngineCommand::ApproveService {
+                    service_id: svc.id.clone(),
+                });
+                ui.close();
+            }
+        } else if ui.button("Start Service").clicked() {
+            let _ = app.engine.send(EngineCommand::StartService {
+                service_id: svc.id.clone(),
+            });
+            ui.close();
+        }
+        ui.separator();
+        if let Some(url) = st.active_url.clone().or_else(|| svc.browser_url())
+            && ui.button("Open in Browser").clicked()
+        {
+            if let Err(e) = devpanel_core::macos_native::open_url(&url) {
+                app.push_toast(e.to_string(), true);
+            }
+            ui.close();
+        }
+        if ui.button("View Logs").clicked() {
+            app.drawer_open = true;
+            app.drawer_tab = DrawerTab::ServiceLogs;
+            app.drawer_service_id = Some(svc.id.clone());
+            ui.close();
+        }
+        if ui.button("Reveal Folder in File Explorer").clicked() {
+            app.explorer.navigate_to(svc.cwd.clone());
+            app.active_view = NavView::Files;
+            ui.close();
+        }
+        if ui.button("Reveal in Finder").clicked() {
+            if let Err(e) = devpanel_core::macos_native::reveal_in_finder(&svc.cwd) {
+                app.push_toast(e.to_string(), true);
+            }
+            ui.close();
+        }
+        if ui.button("Open in Terminal").clicked() {
+            if let Err(e) = devpanel_core::macos_native::open_in_terminal(&svc.cwd) {
+                app.push_toast(e.to_string(), true);
+            }
+            ui.close();
         }
     });
 }
