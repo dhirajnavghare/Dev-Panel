@@ -13,7 +13,9 @@ ICNS_OUT="${RESOURCES_DIR}/DevPanel.icns"
 SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 
 echo "==> Building Release binaries (DevPanel + devpanel-mcp)..."
-cargo build --release --workspace --manifest-path "${ROOT_DIR}/Cargo.toml"
+CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
+RUSTFLAGS="--remap-path-prefix=${ROOT_DIR}=/devpanel --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${HOME}=/home ${RUSTFLAGS:-}" \
+  cargo build --release --workspace --manifest-path "${ROOT_DIR}/Cargo.toml"
 
 echo "==> Generating macOS .icns icon..."
 python3 "${ROOT_DIR}/scripts/generate-icon.py" "${ICON_MASTER}"
@@ -31,11 +33,12 @@ mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 iconutil -c icns "${ICONSET_DIR}" -o "${ICNS_OUT}"
 rm -rf "${ICONSET_DIR}"
 
-cp "${ROOT_DIR}/assets/Info.plist" "${CONTENTS}/Info.plist"
-cp "${ROOT_DIR}/target/release/DevPanel" "${MACOS_DIR}/DevPanel"
-cp "${ROOT_DIR}/target/release/devpanel-mcp" "${MACOS_DIR}/devpanel-mcp"
+COPYFILE_DISABLE=1 cp "${ROOT_DIR}/assets/Info.plist" "${CONTENTS}/Info.plist"
+COPYFILE_DISABLE=1 cp "${ROOT_DIR}/target/release/DevPanel" "${MACOS_DIR}/DevPanel"
+COPYFILE_DISABLE=1 cp "${ROOT_DIR}/target/release/devpanel-mcp" "${MACOS_DIR}/devpanel-mcp"
 chmod 755 "${MACOS_DIR}/DevPanel" "${MACOS_DIR}/devpanel-mcp"
 printf "APPL????" > "${CONTENTS}/PkgInfo"
+xattr -cr "${APP_BUNDLE}" 2>/dev/null || true
 
 echo "==> Validating Info.plist..."
 plutil -lint "${CONTENTS}/Info.plist"

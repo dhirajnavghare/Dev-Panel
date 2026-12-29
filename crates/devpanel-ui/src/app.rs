@@ -1,3 +1,4 @@
+use crate::app_menu::{AppMenuAction, AppMenuBar, init_menu_event_channel};
 use crate::design_system::{
     Icon, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_CAPTION, TEXT_META, TEXT_SECTION,
     TEXT_TITLE, draw_icon, icon_button, kbd_chip, nav_item, secondary_button,
@@ -81,8 +82,33 @@ pub enum SettingsSection {
     Notifications,
     SecurityPrivacy,
     McpIntegration,
+    Updates,
     Advanced,
     About,
+}
+
+pub enum UpdateBgEvent {
+    CheckDone(
+        Result<devpanel_core::updater::UpdateCheckOutcome, String>,
+        bool,
+    ),
+    Progress(String, f32),
+    StageDone(Result<devpanel_core::updater::StagedUpdate, String>),
+}
+
+#[derive(Default)]
+pub struct UpdateUiState {
+    pub rx: Option<std::sync::mpsc::Receiver<UpdateBgEvent>>,
+    pub checking: bool,
+    pub downloading: bool,
+    pub progress: f32,
+    pub progress_label: String,
+    pub auto_checked: bool,
+    pub latest_status: String,
+    pub signing_unconfigured: bool,
+    pub available: Option<devpanel_core::updater::VerifiedUpdate>,
+    pub staged: Option<devpanel_core::updater::StagedUpdate>,
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +211,8 @@ pub enum ConfirmDelete {
 pub struct DevPanelApp {
     pub engine: EngineHandle,
     events: Receiver<EngineEvent>,
+    app_menu: Option<AppMenuBar>,
+    menu_rx: std::sync::mpsc::Receiver<muda::MenuEvent>,
     tray: Option<TrayController>,
     pub snap: Option<EngineSnapshot>,
 
@@ -246,6 +274,11 @@ pub struct DevPanelApp {
     pub notify_on_approval: bool,
     pub notify_on_port_conflict: bool,
 
+    // Cached macOS Settings states (queried lazily to avoid per-frame IPC/Keychain calls)
+    pub cached_login_item: Option<devpanel_core::macos_native::LoginItemState>,
+    pub cached_keychain_mcp: Option<bool>,
+    pub update_state: UpdateUiState,
+
     // Micro-interactions & Loading
     pub busy_label: Option<(String, Instant)>,
     pub copied_key: Option<(String, Instant)>,
@@ -306,6 +339,8 @@ impl DevPanelApp {
         events: Receiver<EngineEvent>,
     ) -> Self {
         install_macos_fonts(&cc.egui_ctx);
+        let menu_rx = init_menu_event_channel(cc.egui_ctx.clone());
+        let app_menu = AppMenuBar::init();
         let tray = TrayController::init(cc.egui_ctx.clone());
         let p = Palette::from_dark(true);
         apply_theme(&cc.egui_ctx, &p);
@@ -313,6 +348,8 @@ impl DevPanelApp {
         Self {
             engine,
             events,
+            app_menu,
+            menu_rx,
             tray,
             snap: None,
             active_view: NavView::Overview,
@@ -358,6 +395,9 @@ impl DevPanelApp {
             notify_on_crash: true,
             notify_on_approval: true,
             notify_on_port_conflict: true,
+            cached_login_item: None,
+            cached_keychain_mcp: None,
+            update_state: UpdateUiState::default(),
             busy_label: None,
             copied_key: None,
             cmd_palette_open: false,
@@ -516,6 +556,12 @@ impl DevPanelApp {
                 }
                 EngineEvent::Toast { message, is_error } => {
                     if !is_error || self.notify_on_crash {
+                        if is_error && !self.window_visible && self.notify_on_crash {
+                            devpanel_core::macos_native::send_macos_notification(
+                                "DevPanel Alert",
+                                &message,
+                            );
+                        }
                         self.push_toast(message, is_error);
                     }
                 }
@@ -539,12 +585,26 @@ impl DevPanelApp {
     }
 
     fn handle_tray_actions(&mut self, ctx: &egui::Context) {
-        let actions: Vec<TrayAction> = self
-            .tray
-            .as_ref()
-            .map(TrayController::poll_actions)
-            .unwrap_or_default();
-        for action in actions {
+        let mut raw_ids = Vec::new();
+        while let Ok(ev) = self.menu_rx.try_recv() {
+            raw_ids.push(ev.id.as_ref().to_string());
+        }
+
+        let mut tray_actions = Vec::new();
+        for id in raw_ids {
+            if let Some(menu_act) = AppMenuBar::action_for_id(&id) {
+                self.dispatch_app_menu_action(ctx, menu_act);
+            } else if let Some(ref tray) = self.tray
+                && let Some(ta) = tray.action_for_menu_id(&id)
+            {
+                tray_actions.push(ta);
+            }
+        }
+        if let Some(ref tray) = self.tray {
+            tray_actions.extend(tray.poll_clicks());
+        }
+
+        for action in tray_actions {
             match action {
                 TrayAction::ShowWindow => {
                     self.window_visible = true;
@@ -583,17 +643,144 @@ impl DevPanelApp {
         }
     }
 
+    fn dispatch_app_menu_action(&mut self, ctx: &egui::Context, action: AppMenuAction) {
+        let reveal_window = |this: &mut Self| {
+            this.window_visible = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        };
+        match action {
+            AppMenuAction::About => {
+                reveal_window(self);
+                self.active_view = NavView::Settings;
+                self.settings_section = SettingsSection::About;
+            }
+            AppMenuAction::CheckForUpdates => {
+                reveal_window(self);
+                self.active_view = NavView::Settings;
+                self.settings_section = SettingsSection::Updates;
+                self.start_update_check(false);
+            }
+            AppMenuAction::Settings => {
+                reveal_window(self);
+                self.active_view = NavView::Settings;
+            }
+            AppMenuAction::QuitPrompt => {
+                reveal_window(self);
+                self.quit_modal_open = true;
+            }
+            AppMenuAction::AddProject => {
+                reveal_window(self);
+                self.open_folder_picker_add_project();
+            }
+            AppMenuAction::QuickLauncher => {
+                reveal_window(self);
+                self.launcher.open = true;
+                self.launcher.query.clear();
+                self.launcher.selected_idx = 0;
+            }
+            AppMenuAction::CommandPalette => {
+                reveal_window(self);
+                self.cmd_palette_open = !self.cmd_palette_open;
+                self.cmd_palette_query.clear();
+                self.cmd_palette_idx = 0;
+            }
+            AppMenuAction::NewFileTab => {
+                reveal_window(self);
+                self.active_view = NavView::Files;
+                let dir = self.explorer.current_dir();
+                let id = format!("tab-{}", self.explorer.tabs.len() + 1);
+                self.explorer
+                    .tabs
+                    .push(devpanel_core::files::ExplorerTab::new(id, dir));
+                self.explorer.active_tab = self.explorer.tabs.len() - 1;
+                self.explorer.dirty = true;
+            }
+            AppMenuAction::ViewOverview => {
+                reveal_window(self);
+                self.active_view = NavView::Overview;
+            }
+            AppMenuAction::ViewProjects => {
+                reveal_window(self);
+                self.active_view = NavView::Projects;
+            }
+            AppMenuAction::ViewServices => {
+                reveal_window(self);
+                self.active_view = NavView::Services;
+            }
+            AppMenuAction::ViewPorts => {
+                reveal_window(self);
+                self.active_view = NavView::Ports;
+                let _ = self.engine.send(EngineCommand::RefreshPorts);
+            }
+            AppMenuAction::ViewActivity => {
+                reveal_window(self);
+                self.active_view = NavView::Activity;
+            }
+            AppMenuAction::ViewFiles => {
+                reveal_window(self);
+                self.active_view = NavView::Files;
+            }
+            AppMenuAction::ViewProcesses => {
+                reveal_window(self);
+                self.active_view = NavView::Processes;
+                self.monitor_state.refresh_processes();
+            }
+            AppMenuAction::ViewLiveLogs => {
+                reveal_window(self);
+                self.active_view = NavView::Services;
+                self.services_tab = ServicesTab::LiveLogs;
+                self.fetch_merged_logs_now();
+            }
+            AppMenuAction::ViewHealthDoctor => {
+                reveal_window(self);
+                self.active_view = NavView::Activity;
+                self.activity_tab = ActivityTab::HealthDoctor;
+                let _ = self.engine.send(EngineCommand::RunDoctor);
+            }
+            AppMenuAction::ToggleDrawer => {
+                reveal_window(self);
+                self.drawer_open = !self.drawer_open;
+            }
+            AppMenuAction::StartAll => {
+                let _ = self.engine.send(EngineCommand::StartAll);
+            }
+            AppMenuAction::StopAll => {
+                let _ = self.engine.send(EngineCommand::StopAll);
+            }
+            AppMenuAction::RefreshAll => {
+                self.set_busy("Refreshing…");
+                let _ = self.engine.send(EngineCommand::RefreshAll);
+            }
+            AppMenuAction::OpenWebsite => {
+                if let Err(e) = devpanel_core::macos_native::open_url("https://dhirajnavghare.com")
+                {
+                    self.push_toast(e.to_string(), true);
+                }
+            }
+            AppMenuAction::OpenContact => {
+                if let Err(e) =
+                    devpanel_core::macos_native::open_url("https://dhirajnavghare.com/contact")
+                {
+                    self.push_toast(e.to_string(), true);
+                }
+            }
+            AppMenuAction::OpenWizard => {
+                reveal_window(self);
+                self.onboarding_step = 0;
+                self.onboarding_force_open = true;
+            }
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let has_native_menu = self.app_menu.is_some();
         let mut open_picker = false;
         ctx.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
             let shift = i.modifiers.shift;
-            if cmd && shift && i.key_pressed(egui::Key::E) {
-                self.active_view = NavView::Files;
-            }
-            if cmd && shift && i.key_pressed(egui::Key::P) {
-                self.active_view = NavView::Processes;
-                self.monitor_state.refresh_processes();
+            if i.key_pressed(egui::Key::Escape) {
+                self.cmd_palette_open = false;
             }
             if cmd && shift && i.key_pressed(egui::Key::L) {
                 self.active_view = NavView::Ports;
@@ -602,54 +789,65 @@ impl DevPanelApp {
             if cmd && shift && i.key_pressed(egui::Key::D) {
                 self.active_view = NavView::Overview;
             }
-            if cmd && i.key_pressed(egui::Key::K) {
-                self.cmd_palette_open = !self.cmd_palette_open;
-                self.cmd_palette_query.clear();
-                self.cmd_palette_idx = 0;
-            }
-            if cmd && i.key_pressed(egui::Key::Num1) {
-                self.active_view = NavView::Overview;
-            }
-            if cmd && i.key_pressed(egui::Key::Num2) {
-                self.active_view = NavView::Projects;
-            }
-            if cmd && i.key_pressed(egui::Key::Num3) {
-                self.active_view = NavView::Services;
-            }
-            if cmd && i.key_pressed(egui::Key::Num4) {
-                self.active_view = NavView::Ports;
-                let _ = self.engine.send(EngineCommand::RefreshPorts);
-            }
-            if cmd && i.key_pressed(egui::Key::Num5) {
-                self.active_view = NavView::Activity;
-            }
-            if cmd && (i.key_pressed(egui::Key::Num6) || i.key_pressed(egui::Key::Comma)) {
+            if cmd && i.key_pressed(egui::Key::Num6) {
                 self.active_view = NavView::Settings;
             }
-            if cmd && i.key_pressed(egui::Key::O) {
-                open_picker = true;
-            }
-            if cmd && i.key_pressed(egui::Key::D) {
-                self.drawer_open = !self.drawer_open;
-            }
-            if cmd && i.key_pressed(egui::Key::L) {
-                self.active_view = NavView::Services;
-                self.services_tab = ServicesTab::LiveLogs;
-            }
-            if cmd && shift && i.key_pressed(egui::Key::H) {
-                self.active_view = NavView::Activity;
-                self.activity_tab = ActivityTab::HealthDoctor;
-                let _ = self.engine.send(EngineCommand::RunDoctor);
-            }
-            if cmd && i.key_pressed(egui::Key::R) {
-                self.set_busy("Refreshing…");
-                let _ = self.engine.send(EngineCommand::RefreshAll);
-            }
-            if cmd && i.key_pressed(egui::Key::Q) {
-                self.quit_modal_open = true;
-            }
-            if i.key_pressed(egui::Key::Escape) {
-                self.cmd_palette_open = false;
+            // Shortcuts bound as native macOS NSMenu accelerators are handled once via
+            // AppMenuBar to avoid double-toggling.
+            if !has_native_menu {
+                if cmd && shift && i.key_pressed(egui::Key::E) {
+                    self.active_view = NavView::Files;
+                }
+                if cmd && shift && i.key_pressed(egui::Key::P) {
+                    self.active_view = NavView::Processes;
+                    self.monitor_state.refresh_processes();
+                }
+                if cmd && i.key_pressed(egui::Key::K) {
+                    self.cmd_palette_open = !self.cmd_palette_open;
+                    self.cmd_palette_query.clear();
+                    self.cmd_palette_idx = 0;
+                }
+                if cmd && i.key_pressed(egui::Key::Num1) {
+                    self.active_view = NavView::Overview;
+                }
+                if cmd && i.key_pressed(egui::Key::Num2) {
+                    self.active_view = NavView::Projects;
+                }
+                if cmd && i.key_pressed(egui::Key::Num3) {
+                    self.active_view = NavView::Services;
+                }
+                if cmd && i.key_pressed(egui::Key::Num4) {
+                    self.active_view = NavView::Ports;
+                    let _ = self.engine.send(EngineCommand::RefreshPorts);
+                }
+                if cmd && i.key_pressed(egui::Key::Num5) {
+                    self.active_view = NavView::Activity;
+                }
+                if cmd && i.key_pressed(egui::Key::Comma) {
+                    self.active_view = NavView::Settings;
+                }
+                if cmd && i.key_pressed(egui::Key::O) {
+                    open_picker = true;
+                }
+                if cmd && i.key_pressed(egui::Key::D) {
+                    self.drawer_open = !self.drawer_open;
+                }
+                if cmd && i.key_pressed(egui::Key::L) {
+                    self.active_view = NavView::Services;
+                    self.services_tab = ServicesTab::LiveLogs;
+                }
+                if cmd && shift && i.key_pressed(egui::Key::H) {
+                    self.active_view = NavView::Activity;
+                    self.activity_tab = ActivityTab::HealthDoctor;
+                    let _ = self.engine.send(EngineCommand::RunDoctor);
+                }
+                if cmd && i.key_pressed(egui::Key::R) {
+                    self.set_busy("Refreshing…");
+                    let _ = self.engine.send(EngineCommand::RefreshAll);
+                }
+                if cmd && i.key_pressed(egui::Key::Q) {
+                    self.quit_modal_open = true;
+                }
             }
         });
         if open_picker {
@@ -727,6 +925,150 @@ impl DevPanelApp {
             let _ = self.engine.send(EngineCommand::ScanFolder { root: path });
             self.active_view = NavView::Projects;
             self.projects_tab = ProjectsTab::Discover;
+        }
+    }
+
+    pub fn start_update_check(&mut self, silent: bool) {
+        if self.update_state.rx.is_some() {
+            return;
+        }
+        let channel = self
+            .snap
+            .as_ref()
+            .map(|s| s.config.general.update_channel.clone())
+            .unwrap_or_else(|| "stable".to_string());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_state.rx = Some(rx);
+        self.update_state.checking = true;
+        self.update_state.last_error = None;
+        if !silent {
+            self.update_state.latest_status = "Checking GitHub Releases…".into();
+        }
+        std::thread::spawn(move || {
+            let res =
+                devpanel_core::updater::check_for_updates(env!("CARGO_PKG_VERSION"), &channel)
+                    .map_err(|e| e.to_string());
+            let _ = tx.send(UpdateBgEvent::CheckDone(res, silent));
+        });
+    }
+
+    pub fn start_update_download(&mut self) {
+        if self.update_state.rx.is_some() {
+            return;
+        }
+        let Some(upd) = self.update_state.available.clone() else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_state.rx = Some(rx);
+        self.update_state.downloading = true;
+        self.update_state.progress = 0.05;
+        self.update_state.progress_label = "Preparing download…".into();
+        self.update_state.last_error = None;
+        std::thread::spawn(move || {
+            let tx_p = tx.clone();
+            let res =
+                devpanel_core::updater::download_and_stage_update(&upd, move |label, frac| {
+                    let _ = tx_p.send(UpdateBgEvent::Progress(label.to_string(), frac));
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(UpdateBgEvent::StageDone(res));
+        });
+    }
+
+    fn poll_updates(&mut self) {
+        if !self.update_state.auto_checked
+            && let Some(ref snap) = self.snap
+        {
+            self.update_state.auto_checked = true;
+            if snap.config.general.auto_check_updates
+                && devpanel_core::updater::effective_pubkey_hex().is_some()
+            {
+                self.start_update_check(true);
+            }
+        }
+        let mut drained = Vec::new();
+        if let Some(ref rx) = self.update_state.rx {
+            while let Ok(ev) = rx.try_recv() {
+                drained.push(ev);
+            }
+        }
+        let mut done = false;
+        for ev in drained {
+            match ev {
+                UpdateBgEvent::Progress(label, frac) => {
+                    self.update_state.progress_label = label;
+                    self.update_state.progress = frac;
+                }
+                UpdateBgEvent::CheckDone(res, silent) => {
+                    self.update_state.checking = false;
+                    done = true;
+                    match res {
+                        Ok(devpanel_core::updater::UpdateCheckOutcome::UpToDate {
+                            latest, ..
+                        }) => {
+                            self.update_state.signing_unconfigured = false;
+                            self.update_state.available = None;
+                            self.update_state.latest_status =
+                                format!("You're up to date (v{latest}).");
+                            if !silent {
+                                self.push_toast("DevPanel is up to date.", false);
+                            }
+                        }
+                        Ok(devpanel_core::updater::UpdateCheckOutcome::UpdateAvailable(upd)) => {
+                            let v = upd.manifest.version.clone();
+                            self.update_state.signing_unconfigured = false;
+                            self.update_state.latest_status = format!("Update available: v{v}");
+                            self.update_state.available = Some(*upd);
+                            self.push_toast(
+                                format!("DevPanel v{v} is available (Settings → Updates)."),
+                                false,
+                            );
+                        }
+                        Ok(
+                            devpanel_core::updater::UpdateCheckOutcome::SigningKeyUnconfigured {
+                                ..
+                            },
+                        ) => {
+                            self.update_state.signing_unconfigured = true;
+                            self.update_state.latest_status =
+                                    "Automatic signed updates are awaiting maintainer key pinning. Use GitHub Releases for manual downloads.".into();
+                        }
+                        Err(e) => {
+                            self.update_state.last_error = Some(e.clone());
+                            self.update_state.latest_status = "Update check failed.".into();
+                            if !silent {
+                                self.push_toast(e, true);
+                            }
+                        }
+                    }
+                }
+                UpdateBgEvent::StageDone(res) => {
+                    self.update_state.downloading = false;
+                    done = true;
+                    match res {
+                        Ok(st) => {
+                            let v = st.version.clone();
+                            self.update_state.progress = 1.0;
+                            self.update_state.progress_label =
+                                format!("Verified v{v} — ready to install & restart.");
+                            self.update_state.staged = Some(st);
+                            self.push_toast(
+                                format!("DevPanel v{v} verified and ready to install."),
+                                false,
+                            );
+                        }
+                        Err(e) => {
+                            self.update_state.last_error = Some(e.clone());
+                            self.update_state.progress_label.clear();
+                            self.push_toast(e, true);
+                        }
+                    }
+                }
+            }
+        }
+        if done {
+            self.update_state.rx = None;
         }
     }
 
@@ -808,6 +1150,7 @@ impl eframe::App for DevPanelApp {
         self.handle_tray_actions(&ctx);
         self.handle_shortcuts(&ctx);
         self.poll_logs_if_needed();
+        self.poll_updates();
 
         // Initialize global hotkeys & clipboard opt-in load once snapshot arrives.
         if !self.hotkeys_initialized
@@ -890,7 +1233,39 @@ impl eframe::App for DevPanelApp {
             }
         }
 
-        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        // Adaptive repaint interval for Apple Silicon energy efficiency:
+        // drop to 1 Hz when hidden or idle; stay crisp at 4 Hz when streaming logs or running jobs.
+        let any_active_service = self
+            .snap
+            .as_ref()
+            .is_some_and(|s| s.statuses.values().any(|st| st.lifecycle.is_active()));
+        let any_bg_job = self.busy_label.is_some()
+            || self.monitor_state.storage_rx.is_some()
+            || self.monitor_state.env_rx.is_some()
+            || self.apps_state.rx.is_some()
+            || self.apps_state.size_rx.is_some()
+            || self.explorer.search_rx.is_some()
+            || self.explorer.size_rx.is_some()
+            || self.explorer.open_with_rx.is_some()
+            || self.launcher.spotlight_rx.is_some()
+            || self.utils_state.file_rx.is_some()
+            || self.utils_state.tcp_rx.is_some()
+            || self.utils_state.public_ip_rx.is_some()
+            || self.utils_state.sys_rx.is_some()
+            || self.update_state.rx.is_some();
+        let streaming_logs =
+            (self.drawer_open && self.drawer_tab == DrawerTab::ServiceLogs && self.log_auto_scroll)
+                || (self.active_view == NavView::Services
+                    && self.services_tab == ServicesTab::LiveLogs
+                    && self.log_auto_scroll);
+        let interval_ms = if !self.window_visible {
+            1000
+        } else if any_bg_job || streaming_logs || any_active_service || !self.toasts.is_empty() {
+            250
+        } else {
+            1000
+        };
+        ctx.request_repaint_after(std::time::Duration::from_millis(interval_ms));
 
         // --- Sidebar (236pt macOS HIG source list) ---
         egui::Panel::left("devpanel_sidebar")
@@ -1170,7 +1545,7 @@ impl DevPanelApp {
                     Icon::Search,
                     "Quick Launcher",
                     self.launcher.open,
-                    Some("⌥␣"),
+                    Some("⌥Space"),
                     Some(p.accent),
                 )
                 .on_hover_text("Global fuzzy launcher (Option+Space)")
@@ -1227,7 +1602,7 @@ impl DevPanelApp {
                 if nav_item(
                     ui,
                     p,
-                    Icon::Sparkle,
+                    Icon::Apps,
                     "Apps",
                     self.active_view == NavView::Apps,
                     None,
@@ -1264,7 +1639,7 @@ impl DevPanelApp {
                 if nav_item(
                     ui,
                     p,
-                    Icon::Wrench,
+                    Icon::Terminal,
                     "Environment",
                     self.active_view == NavView::Environment,
                     None,
@@ -1278,7 +1653,7 @@ impl DevPanelApp {
                 if nav_item(
                     ui,
                     p,
-                    Icon::Overview,
+                    Icon::HardDrive,
                     "Storage",
                     self.active_view == NavView::Storage,
                     None,
@@ -1292,7 +1667,7 @@ impl DevPanelApp {
                 if nav_item(
                     ui,
                     p,
-                    Icon::Edit,
+                    Icon::Sliders,
                     "File Utilities",
                     self.active_view == NavView::FileUtils,
                     None,
@@ -1645,13 +2020,16 @@ impl DevPanelApp {
                             .corner_radius(CornerRadius::same(9))
                             .inner_margin(Margin::symmetric(12, 9))
                             .show(ui, |ui| {
-                                ui.set_max_width(400.0);
+                                ui.set_max_width(380.0);
                                 ui.horizontal(|ui| {
                                     draw_icon(ui, ic, 14.0, col);
-                                    ui.label(
-                                        RichText::new(&toast.message)
-                                            .color(p.text_primary)
-                                            .size(TEXT_META),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&toast.message)
+                                                .color(p.text_primary)
+                                                .size(TEXT_META),
+                                        )
+                                        .wrap(),
                                     );
                                 });
                             });

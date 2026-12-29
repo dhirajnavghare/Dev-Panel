@@ -73,6 +73,7 @@ pub struct MonitorState {
     pub storage_cancel: Option<Arc<AtomicBool>>,
     pub storage_rx: Option<Receiver<StorageReport>>,
     pub confirm_trash_cache: Option<Vec<PathBuf>>,
+    pub cached_apfs_volume: Option<(u64, u64)>,
 }
 
 impl Default for MonitorState {
@@ -106,6 +107,7 @@ impl Default for MonitorState {
             storage_cancel: None,
             storage_rx: None,
             confirm_trash_cache: None,
+            cached_apfs_volume: None,
         }
     }
 }
@@ -401,7 +403,7 @@ pub fn render_environment(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
             p,
             &mut app.monitor_state.env_tab,
             &[
-                (EnvTab::Tools, Icon::Cpu, "Toolchains"),
+                (EnvTab::Tools, Icon::Terminal, "Toolchains"),
                 (EnvTab::PathAndConflicts, Icon::Alert, "PATH & Conflicts"),
                 (EnvTab::Variables, Icon::Settings, "Env Editor"),
                 (EnvTab::Compare, Icon::Layers, "Compare Projects"),
@@ -741,6 +743,44 @@ pub fn render_storage(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
     app.monitor_state.poll_storage();
     let scanning = app.monitor_state.storage_rx.is_some();
 
+    // Cache APFS root volume free/total space once (avoid per-frame Disks syscalls).
+    let (apfs_avail, apfs_total) = *app.monitor_state.cached_apfs_volume.get_or_insert_with(|| {
+        let disks = sysinfo::Disks::new_with_refreshed_list();
+        disks
+            .iter()
+            .find(|d| d.mount_point() == std::path::Path::new("/"))
+            .or_else(|| disks.first())
+            .map(|d| (d.available_space(), d.total_space()))
+            .unwrap_or((0, 0))
+    });
+
+    if apfs_total > 0 {
+        let used = apfs_total.saturating_sub(apfs_avail);
+        subtle_panel(p).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                draw_icon(ui, Icon::HardDrive, 14.0, p.info);
+                ui.label(
+                    RichText::new(format!(
+                        "APFS Disk: {} free of {} ({} used)",
+                        format_bytes(apfs_avail),
+                        format_bytes(apfs_total),
+                        format_bytes(used)
+                    ))
+                    .strong()
+                    .size(TEXT_META),
+                );
+                ui.label(
+                    RichText::new(
+                        "· Note: macOS Finder includes purgeable APFS snapshots & caches in 'Available' space; DevPanel shows raw immediate free space.",
+                    )
+                    .size(TEXT_CAPTION)
+                    .color(p.text_muted),
+                );
+            });
+        });
+        ui.add_space(SPACE_XS);
+    }
+
     card(p).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Folder:").size(TEXT_META).color(p.text_muted));
@@ -775,7 +815,7 @@ pub fn render_storage(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
         empty_state(
             ui,
             p,
-            Icon::Cpu,
+            Icon::HardDrive,
             "Ready to analyze disk usage",
             "Choose a folder (such as your Developer directory or Home) to find large files, duplicates, and cleanable dev caches safely.",
             p.accent,
@@ -790,9 +830,9 @@ pub fn render_storage(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
             p,
             &mut app.monitor_state.storage_tab,
             &[
-                (StorageTab::Overview, Icon::Overview, "Treemap"),
+                (StorageTab::Overview, Icon::HardDrive, "Treemap"),
                 (StorageTab::DevCaches, Icon::Wrench, "Dev Caches"),
-                (StorageTab::LargeFiles, Icon::Logs, "Large Files"),
+                (StorageTab::LargeFiles, Icon::File, "Large Files"),
                 (StorageTab::Duplicates, Icon::Copy, "Duplicates"),
                 (StorageTab::EmptyDirs, Icon::Folder, "Empty Dirs"),
             ],
@@ -1005,12 +1045,42 @@ pub fn render_storage(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
     }
 
     if let Some(paths) = app.monitor_state.confirm_trash_cache.clone() {
+        let est_bytes: u64 = paths
+            .iter()
+            .map(|pt| {
+                rep.dev_caches
+                    .iter()
+                    .find(|dc| &dc.path == pt)
+                    .map(|dc| dc.size_bytes)
+                    .or_else(|| {
+                        rep.large_files
+                            .iter()
+                            .find(|lf| &lf.path == pt)
+                            .map(|lf| lf.size_bytes)
+                    })
+                    .unwrap_or(0)
+            })
+            .sum();
         egui::Window::new("Confirm Trash Cleanup")
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ui.ctx(), |ui| {
-                ui.label(RichText::new("Move selected path(s) to macOS Trash?").strong());
+                let summary = if est_bytes > 0 {
+                    format!(
+                        "Dry-run: {} item(s) · ~{} estimated recoverable via macOS Trash",
+                        paths.len(),
+                        format_bytes(est_bytes)
+                    )
+                } else {
+                    format!("Dry-run: {} item(s) will move to macOS Trash", paths.len())
+                };
+                ui.label(RichText::new(summary).strong());
+                ui.label(
+                    RichText::new("Items are moved to Trash (never rm -rf) so you can restore them from Finder.")
+                        .size(TEXT_CAPTION)
+                        .color(p.text_muted),
+                );
                 for pt in &paths {
                     ui.label(
                         RichText::new(pt.display().to_string())
@@ -1023,6 +1093,7 @@ pub fn render_storage(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                         match trash_cleanup_paths(&paths, true) {
                             Ok(n) => {
                                 app.push_toast(format!("Moved {n} path(s) to Trash."), false);
+                                app.monitor_state.cached_apfs_volume = None;
                                 app.monitor_state.start_storage_scan();
                             }
                             Err(e) => app.push_toast(e.to_string(), true),

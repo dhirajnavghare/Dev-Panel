@@ -13,7 +13,9 @@ use devpanel_core::apps::{
     uninstall_to_trash,
 };
 use devpanel_core::fuzzy::score_with_usage;
-use devpanel_core::macos_native::{launch_app, reveal_in_finder};
+use devpanel_core::macos_native::{
+    launch_app, open_with_default, reveal_in_finder, spotlight_search,
+};
 use devpanel_core::runtime::EngineCommand;
 use devpanel_core::workspaces::{
     WorkspaceLaunchReport, WorkspaceProfile, WorkspacesConfig, launch_workspace,
@@ -116,6 +118,53 @@ pub struct LauncherState {
     pub selected_idx: usize,
     pub usage_counts: BTreeMap<String, u32>,
     pub recent_queries: Vec<String>,
+    pub spotlight_query: String,
+    pub spotlight_results: Vec<PathBuf>,
+    pub spotlight_rx: Option<Receiver<(String, Vec<PathBuf>)>>,
+    pub spotlight_last_query_at: Option<std::time::Instant>,
+}
+
+impl LauncherState {
+    pub fn poll_spotlight(&mut self, query: &str) {
+        if let Some(ref rx) = self.spotlight_rx
+            && let Ok((done_q, results)) = rx.try_recv()
+        {
+            if done_q == query.trim() {
+                self.spotlight_results = results;
+            }
+            self.spotlight_rx = None;
+        }
+        let trimmed = query.trim();
+        if trimmed.len() < 3 {
+            self.spotlight_results.clear();
+            self.spotlight_query.clear();
+            self.spotlight_last_query_at = None;
+            return;
+        }
+        if trimmed != self.spotlight_query {
+            let now = std::time::Instant::now();
+            match self.spotlight_last_query_at {
+                Some(ts) if ts.elapsed().as_millis() >= 200 => {
+                    self.spotlight_query = trimmed.to_string();
+                    self.spotlight_last_query_at = Some(now);
+                    let q_owned = trimmed.to_string();
+                    let scope = directories::BaseDirs::new()
+                        .map(|b| b.home_dir().to_owned())
+                        .unwrap_or_else(|| PathBuf::from("/Users"));
+                    let (tx, rx) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let hits = spotlight_search(&q_owned, &scope, 12);
+                        let _ = tx.send((q_owned, hits));
+                    });
+                    self.spotlight_rx = Some(rx);
+                }
+                None => {
+                    self.spotlight_last_query_at = Some(now);
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -137,6 +186,8 @@ pub fn render_quick_launcher(app: &mut DevPanelApp, ctx: &egui::Context, p: &Pal
     }
     app.apps_state.ensure_loaded();
     app.apps_state.poll();
+    let q_now = app.launcher.query.clone();
+    app.launcher.poll_spotlight(&q_now);
 
     #[derive(Clone)]
     enum LaunchKind {
@@ -144,6 +195,7 @@ pub fn render_quick_launcher(app: &mut DevPanelApp, ctx: &egui::Context, p: &Pal
         App(String),
         Project(String),
         Dir(PathBuf),
+        SpotlightFile(PathBuf),
         Clipboard(String),
         ProcessFocus(u32),
         StartAll,
@@ -283,7 +335,7 @@ pub fn render_quick_launcher(app: &mut DevPanelApp, ctx: &egui::Context, p: &Pal
                 &mut hits,
                 &app.launcher.usage_counts,
                 format!("fav:{}", fav.display()),
-                Icon::Heart,
+                Icon::Star,
                 "Favorite",
                 n,
                 fav.display().to_string(),
@@ -314,7 +366,7 @@ pub fn render_quick_launcher(app: &mut DevPanelApp, ctx: &egui::Context, p: &Pal
             &mut hits,
             &app.launcher.usage_counts,
             format!("app:{}", a.name),
-            Icon::Sparkle,
+            Icon::Apps,
             "App",
             a.name.clone(),
             a.path.display().to_string(),
@@ -356,9 +408,35 @@ pub fn render_quick_launcher(app: &mut DevPanelApp, ctx: &egui::Context, p: &Pal
                 LaunchKind::ProcessFocus(proc_item.pid),
             );
         }
+        for sp in app.launcher.spotlight_results.iter().take(12) {
+            let title = sp
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| sp.display().to_string());
+            let is_dir = sp.is_dir();
+            hits.push(Hit {
+                key: format!("md:{}", sp.display()),
+                score: 10
+                    + app
+                        .launcher
+                        .usage_counts
+                        .get(&format!("md:{}", sp.display()))
+                        .copied()
+                        .unwrap_or(0) as i64,
+                icon: if is_dir { Icon::Folder } else { Icon::File },
+                category: "Spotlight",
+                title,
+                subtitle: sp.display().to_string(),
+                kind: if is_dir {
+                    LaunchKind::Dir(sp.clone())
+                } else {
+                    LaunchKind::SpotlightFile(sp.clone())
+                },
+            });
+        }
     }
 
-    hits.sort_by(|a, b| b.score.cmp(&a.score));
+    hits.sort_by_key(|a| std::cmp::Reverse(a.score));
     hits.truncate(30);
     if !hits.is_empty() {
         app.launcher.selected_idx = app.launcher.selected_idx.min(hits.len() - 1);
@@ -528,6 +606,11 @@ pub fn render_quick_launcher(app: &mut DevPanelApp, ctx: &egui::Context, p: &Pal
             LaunchKind::Dir(dir) => {
                 app.explorer.navigate_to(dir);
                 app.active_view = NavView::Files;
+            }
+            LaunchKind::SpotlightFile(path) => {
+                if let Err(e) = open_with_default(&path) {
+                    app.push_toast(e.to_string(), true);
+                }
             }
             LaunchKind::Clipboard(txt) => {
                 app.clipboard_watcher.write_text(&txt);
@@ -1056,14 +1139,16 @@ pub fn render_workspaces(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
         card(p).show(ui, |ui| {
             section_header(ui, p, "Last Launch Report", None);
             for l in &rep.launched {
-                ui.label(RichText::new(format!("✓ {l}")).size(TEXT_META).color(p.ok));
+                ui.horizontal(|ui| {
+                    draw_icon(ui, Icon::Check, 13.0, p.ok);
+                    ui.label(RichText::new(l).size(TEXT_META).color(p.ok));
+                });
             }
             for s in &rep.skipped_or_failed {
-                ui.label(
-                    RichText::new(format!("• {s}"))
-                        .size(TEXT_META)
-                        .color(p.warn),
-                );
+                ui.horizontal(|ui| {
+                    draw_icon(ui, Icon::Alert, 13.0, p.warn);
+                    ui.label(RichText::new(s).size(TEXT_META).color(p.warn));
+                });
             }
         });
         ui.add_space(SPACE_SM);

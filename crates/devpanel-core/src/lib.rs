@@ -20,6 +20,7 @@ pub mod files;
 pub mod fuzzy;
 pub mod history;
 pub mod ipc;
+pub mod keychain;
 pub mod lan;
 pub mod macos_native;
 pub mod models;
@@ -35,6 +36,7 @@ pub mod shortcuts;
 pub mod storage;
 pub mod system;
 pub mod system_utils;
+pub mod updater;
 pub mod workspaces;
 
 pub use error::{DevPanelError, Result};

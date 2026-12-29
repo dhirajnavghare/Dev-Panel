@@ -296,15 +296,18 @@ pub fn spawn_engine(paths: AppPaths) -> Result<(EngineHandle, mpsc::Receiver<Eng
     let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>(256);
     let (ui_tx, ui_rx) = mpsc::channel::<EngineEvent>(256);
 
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .thread_name("devpanel-tokio")
+        .build()
+        .map_err(|e| {
+            DevPanelError::Process(format!("Failed to initialize DevPanel Tokio runtime: {e}"))
+        })?;
+
     std::thread::Builder::new()
         .name("devpanel-runtime".into())
         .spawn(move || {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(4)
-                .enable_all()
-                .thread_name("devpanel-tokio")
-                .build()
-                .expect("Failed to initialize DevPanel Tokio runtime");
             rt.block_on(async move {
                 run_engine_loop(paths, cmd_rx, ui_tx).await;
             });

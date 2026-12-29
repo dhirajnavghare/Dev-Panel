@@ -1,4 +1,5 @@
 mod app;
+mod app_menu;
 mod design_system;
 mod hotkeys;
 mod modals;
@@ -17,15 +18,27 @@ use devpanel_core::config::AppPaths;
 use devpanel_core::runtime::spawn_engine;
 use tracing_subscriber::EnvFilter;
 
-fn main() -> eframe::Result<()> {
+fn main() -> std::process::ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
 
-    let paths = AppPaths::resolve().expect("Failed to resolve DevPanel configuration paths");
-    let (engine, events) = spawn_engine(paths).expect("Failed to start DevPanel runtime engine");
+    let paths = match AppPaths::resolve() {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!("Failed to resolve DevPanel configuration paths: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let (engine, events) = match spawn_engine(paths) {
+        Ok(pair) => pair,
+        Err(e) => {
+            tracing::error!("Failed to start DevPanel runtime engine: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
 
     let app_icon = build_window_icon();
     let mut viewport = egui::ViewportBuilder::default()
@@ -43,11 +56,17 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    match eframe::run_native(
         "DevPanel",
         options,
         Box::new(move |cc| Ok(Box::new(app::DevPanelApp::new(cc, engine, events)))),
-    )
+    ) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!("DevPanel GUI exited with error: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 
 fn build_window_icon() -> Option<egui::IconData> {

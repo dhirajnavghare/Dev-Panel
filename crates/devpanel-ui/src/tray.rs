@@ -1,7 +1,6 @@
 use devpanel_core::models::{Project, ServiceLifecycle, ServiceRuntimeStatus};
-use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use muda::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -21,7 +20,6 @@ pub struct TrayController {
     tray: TrayIcon,
     item_actions: BTreeMap<String, TrayAction>,
     last_signature: String,
-    menu_rx: Receiver<muda::MenuEvent>,
     click_rx: Receiver<TrayIconEvent>,
 }
 
@@ -41,13 +39,6 @@ impl TrayController {
             .build()
             .ok()?;
 
-        let (menu_tx, menu_rx) = mpsc::channel();
-        let ctx_menu = egui_ctx.clone();
-        MenuEvent::set_event_handler(Some(Arc::new(move |ev: MenuEvent| {
-            let _ = menu_tx.send(ev);
-            ctx_menu.request_repaint();
-        })));
-
         let (click_tx, click_rx) = mpsc::channel();
         let ctx_click = egui_ctx;
         TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
@@ -63,7 +54,6 @@ impl TrayController {
             tray,
             item_actions,
             last_signature: String::new(),
-            menu_rx,
             click_rx,
         })
     }
@@ -157,13 +147,12 @@ impl TrayController {
             .set_tooltip(Some(format!("DevPanel ({running_count} running)")));
     }
 
-    pub fn poll_actions(&self) -> Vec<TrayAction> {
+    pub fn action_for_menu_id(&self, id: &str) -> Option<TrayAction> {
+        self.item_actions.get(id).cloned()
+    }
+
+    pub fn poll_clicks(&self) -> Vec<TrayAction> {
         let mut out = Vec::new();
-        while let Ok(ev) = self.menu_rx.try_recv() {
-            if let Some(action) = self.item_actions.get(ev.id.as_ref()) {
-                out.push(action.clone());
-            }
-        }
         while let Ok(ev) = self.click_rx.try_recv() {
             if let TrayIconEvent::DoubleClick { .. } = ev {
                 out.push(TrayAction::ShowWindow);

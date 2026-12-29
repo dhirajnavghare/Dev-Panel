@@ -326,8 +326,9 @@ fn render_system_and_docker(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                             Some(p.info),
                         )
                         .clicked()
+                        && let Err(e) = devpanel_core::macos_native::open_url(url)
                     {
-                        let _ = open::that(url);
+                        app.push_toast(e.to_string(), true);
                     }
                     if svc.def.kind != SystemServiceKind::ExternalProbe {
                         if icon_button(ui, p, Icon::Restart, "Restart service", None).clicked() {

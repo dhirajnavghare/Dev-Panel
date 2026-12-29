@@ -74,7 +74,7 @@ pub fn discover_installed_apps() -> Vec<InstalledApp> {
         }
     }
 
-    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps.sort_by_key(|a| a.name.to_lowercase());
     apps.dedup_by(|a, b| a.path == b.path);
     apps
 }
@@ -240,7 +240,7 @@ pub fn find_app_leftovers_in_home(app: &InstalledApp, home: &Path) -> Vec<AppLef
             }
         }
     }
-    out.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    out.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
     out
 }
 
