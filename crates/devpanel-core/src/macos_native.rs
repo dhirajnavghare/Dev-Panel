@@ -138,13 +138,13 @@ pub fn launch_app(app_or_path: &str) -> Result<()> {
     spawn_detached("/usr/bin/open", &["-a", app_or_path])
 }
 
-/// Opens a URL in the default browser cleanly without a shell.
+/// Opens a URL in the default browser or mail client cleanly without a shell.
 pub fn open_url(url: &str) -> Result<()> {
-    if url.chars().any(char::is_control)
-        || !(url.starts_with("http://")
-            || url.starts_with("https://")
-            || url.starts_with("x-apple.systempreferences:"))
-    {
+    let valid_scheme = url.starts_with("http://")
+        || url.starts_with("https://")
+        || url.starts_with("x-apple.systempreferences:")
+        || (url.starts_with("mailto:") && !url.chars().any(char::is_whitespace));
+    if url.chars().any(char::is_control) || !valid_scheme {
         return Err(DevPanelError::Security(format!(
             "Refusing to open unsupported or invalid URL: {url}"
         )));

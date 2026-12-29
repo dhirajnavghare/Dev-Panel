@@ -213,6 +213,7 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
             "MCP Integration",
         ),
         (SettingsSection::Advanced, Icon::Wrench, "Advanced"),
+        (SettingsSection::About, Icon::Heart, "About"),
     ];
 
     ui.horizontal_top(|ui| {
@@ -849,6 +850,184 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                                 });
                             }
                         }
+                    });
+                }
+                SettingsSection::About => {
+                    card(p).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (ir, _) =
+                                ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
+                            ui.painter()
+                                .rect_filled(ir, egui::CornerRadius::same(11), p.accent_fill);
+                            crate::design_system::paint_icon(
+                                ui.painter(),
+                                egui::Rect::from_center_size(ir.center(), egui::vec2(24.0, 24.0)),
+                                Icon::Layers,
+                                egui::Color32::WHITE,
+                            );
+                            ui.add_space(SPACE_XS);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("DevPanel")
+                                            .size(20.0)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    );
+                                    status_badge(
+                                        ui,
+                                        Icon::Sparkle,
+                                        &format!("v{}", env!("CARGO_PKG_VERSION")),
+                                        p.accent,
+                                    );
+                                });
+                                ui.label(
+                                    RichText::new(
+                                        "Native macOS Productivity & Developer Control Center",
+                                    )
+                                    .size(TEXT_META)
+                                    .color(p.text_secondary),
+                                );
+                            });
+                        });
+                        ui.add_space(SPACE_MD);
+                        ui.separator();
+                        ui.add_space(SPACE_SM);
+
+                        form_row(
+                            ui,
+                            p,
+                            "Developer",
+                            "Creator & maintainer of DevPanel",
+                            |ui| {
+                                ui.label(
+                                    RichText::new("Dhiraj Navghare")
+                                        .size(TEXT_BODY)
+                                        .strong()
+                                        .color(p.text_primary),
+                                );
+                            },
+                        );
+                        ui.separator();
+                        form_row(
+                            ui,
+                            p,
+                            "Website",
+                            "https://dhirajnavghare.com",
+                            |ui| {
+                                ui.horizontal(|ui| {
+                                    if secondary_button(
+                                        ui,
+                                        p,
+                                        Some(Icon::ExternalLink),
+                                        "Open",
+                                    )
+                                    .clicked()
+                                        && let Err(e) = devpanel_core::macos_native::open_url(
+                                            "https://dhirajnavghare.com",
+                                        )
+                                    {
+                                        app.push_toast(e.to_string(), true);
+                                    }
+                                    let lbl = if app.is_recently_copied("about_web") {
+                                        "Copied!"
+                                    } else {
+                                        "Copy"
+                                    };
+                                    if secondary_button(ui, p, Some(Icon::Copy), lbl).clicked() {
+                                        app.copy_with_feedback(
+                                            ui.ctx(),
+                                            "about_web",
+                                            "https://dhirajnavghare.com".into(),
+                                            "Copied website URL.",
+                                        );
+                                    }
+                                });
+                            },
+                        );
+                        ui.separator();
+                        form_row(
+                            ui,
+                            p,
+                            "Contact",
+                            "https://dhirajnavghare.com/contact",
+                            |ui| {
+                                ui.horizontal(|ui| {
+                                    if secondary_button(
+                                        ui,
+                                        p,
+                                        Some(Icon::ExternalLink),
+                                        "Open",
+                                    )
+                                    .clicked()
+                                        && let Err(e) = devpanel_core::macos_native::open_url(
+                                            "https://dhirajnavghare.com/contact",
+                                        )
+                                    {
+                                        app.push_toast(e.to_string(), true);
+                                    }
+                                    let lbl = if app.is_recently_copied("about_contact") {
+                                        "Copied!"
+                                    } else {
+                                        "Copy"
+                                    };
+                                    if secondary_button(ui, p, Some(Icon::Copy), lbl).clicked() {
+                                        app.copy_with_feedback(
+                                            ui.ctx(),
+                                            "about_contact",
+                                            "https://dhirajnavghare.com/contact".into(),
+                                            "Copied contact URL.",
+                                        );
+                                    }
+                                });
+                            },
+                        );
+                        ui.separator();
+                        form_row(
+                            ui,
+                            p,
+                            "Email",
+                            "mail@dhirajnavghare.com",
+                            |ui| {
+                                ui.horizontal(|ui| {
+                                    if secondary_button(
+                                        ui,
+                                        p,
+                                        Some(Icon::ExternalLink),
+                                        "Send Email",
+                                    )
+                                    .clicked()
+                                        && let Err(e) = devpanel_core::macos_native::open_url(
+                                            "mailto:mail@dhirajnavghare.com",
+                                        )
+                                    {
+                                        app.push_toast(e.to_string(), true);
+                                    }
+                                    let lbl = if app.is_recently_copied("about_email") {
+                                        "Copied!"
+                                    } else {
+                                        "Copy"
+                                    };
+                                    if secondary_button(ui, p, Some(Icon::Copy), lbl).clicked() {
+                                        app.copy_with_feedback(
+                                            ui.ctx(),
+                                            "about_email",
+                                            "mail@dhirajnavghare.com".into(),
+                                            "Copied email address.",
+                                        );
+                                    }
+                                });
+                            },
+                        );
+                        ui.add_space(SPACE_MD);
+                        subtle_panel(p).show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Copyright © 2026 Dhiraj Navghare · MIT License · Local-first, zero telemetry.")
+                                    .size(TEXT_CAPTION)
+                                    .color(p.text_muted),
+                            );
+                        });
                     });
                 }
             }

@@ -82,6 +82,7 @@ pub enum SettingsSection {
     SecurityPrivacy,
     McpIntegration,
     Advanced,
+    About,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
