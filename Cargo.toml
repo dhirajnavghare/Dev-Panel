@@ -55,7 +55,7 @@ sysinfo = "0.38"
 
 # GUI
 eframe = "0.35"
-egui = "0.34"
+egui = "0.35"
 rfd = "0.18"
 tray-icon = "0.29"
 muda = "0.22"
