@@ -105,6 +105,8 @@ pub struct GeneralSettings {
     pub default_quit_action: QuitAction,
     #[serde(default = "default_true")]
     pub capture_login_shell_env: bool,
+    #[serde(default = "default_true")]
+    pub auto_reassign_port: bool,
     #[serde(default)]
     pub preferred_shell: Option<String>,
     #[serde(default)]
@@ -134,6 +136,7 @@ impl Default for GeneralSettings {
             close_to_tray: true,
             default_quit_action: QuitAction::Ask,
             capture_login_shell_env: true,
+            auto_reassign_port: true,
             preferred_shell: None,
             preferred_editor: None,
             onboarding_completed: false,
@@ -840,6 +843,8 @@ pub struct ServiceRuntimeStatus {
     pub lan_active: bool,
     pub lan_url: Option<String>,
     pub active_url: Option<String>,
+    #[serde(default)]
+    pub active_port: Option<u16>,
 }
 
 impl ServiceRuntimeStatus {
@@ -860,6 +865,7 @@ impl ServiceRuntimeStatus {
             lan_active: false,
             lan_url: None,
             active_url: None,
+            active_port: None,
         }
     }
 }

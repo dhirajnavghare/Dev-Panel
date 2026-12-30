@@ -210,7 +210,11 @@ impl ProcessSupervisor {
                         probe_detail: Some("Re-attached after DevPanel relaunch".into()),
                         lan_active: lease.lan_was_active,
                         lan_url: None,
-                        active_url: svc.browser_url(),
+                        active_url: lease
+                            .port
+                            .map(|p| format!("http://127.0.0.1:{p}"))
+                            .or_else(|| svc.browser_url()),
+                        active_port: lease.port,
                     };
                     self.statuses
                         .write()
@@ -284,11 +288,52 @@ impl ProcessSupervisor {
         lan_url: Option<String>,
         is_auto_restart: bool,
     ) -> futures::future::BoxFuture<'a, Result<ProcessIdentity>> {
+        self.start_service_with_port_override(
+            svc,
+            base_env,
+            extra_env,
+            lan_active,
+            original_bind_host,
+            lan_url,
+            is_auto_restart,
+            None,
+        )
+    }
+
+    /// Starts a managed service while applying a runtime-only dynamic port override
+    /// `(effective_args, effective_port, effective_url)` after verifying approval on the
+    /// unmodified saved `ServiceConfig`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_service_with_port_override<'a>(
+        &'a self,
+        svc: &'a ServiceConfig,
+        base_env: &'a BTreeMap<String, String>,
+        extra_env: &'a BTreeMap<String, String>,
+        lan_active: bool,
+        original_bind_host: Option<String>,
+        lan_url: Option<String>,
+        is_auto_restart: bool,
+        port_override: Option<(Vec<String>, u16, String)>,
+    ) -> futures::future::BoxFuture<'a, Result<ProcessIdentity>> {
         Box::pin(async move {
-            // 1. Refuse unapproved repository/history/custom-detector commands.
+            // 1. Always verify approval against the UNMODIFIED saved service config.
             let fp = ensure_service_approved(svc)?;
-            validate_argv(&svc.command, &svc.args)?;
-            enforce_command_allowed(&svc.display_command())?;
+            let effective_args: &[String] = port_override
+                .as_ref()
+                .map(|(args, _, _)| args.as_slice())
+                .unwrap_or(&svc.args);
+            let effective_port = port_override
+                .as_ref()
+                .map(|(_, port, _)| *port)
+                .or(svc.port);
+            let effective_override_url = port_override.as_ref().map(|(_, _, url)| url.as_str());
+            let effective_cmd_display = if effective_args.is_empty() {
+                svc.command.clone()
+            } else {
+                format!("{} {}", svc.command, effective_args.join(" "))
+            };
+            validate_argv(&svc.command, effective_args)?;
+            enforce_command_allowed(&effective_cmd_display)?;
 
             // 2. Check cwd exists.
             if !svc.cwd.is_dir() {
@@ -352,7 +397,11 @@ impl ProcessSupervisor {
             st.lifecycle = ServiceLifecycle::Starting;
             st.lan_active = lan_active;
             st.lan_url = lan_url.clone();
-            st.active_url = lan_url.clone().or_else(|| svc.browser_url());
+            st.active_port = effective_port;
+            st.active_url = lan_url
+                .clone()
+                .or_else(|| effective_override_url.map(str::to_string))
+                .or_else(|| svc.browser_url());
             st.restart_count = self
                 .restart_attempts
                 .lock()
@@ -369,11 +418,11 @@ impl ProcessSupervisor {
             // 6. Spawn in its own process group (`process_group(0)`).
             let mut cmd = if svc.use_shell {
                 let mut c = Command::new("/bin/sh");
-                c.arg("-c").arg(svc.display_command());
+                c.arg("-c").arg(&effective_cmd_display);
                 c
             } else {
                 let mut c = Command::new(&svc.command);
-                c.args(&svc.args);
+                c.args(effective_args);
                 c
             };
 
@@ -444,7 +493,7 @@ impl ProcessSupervisor {
                 project_id: svc.project_id.clone(),
                 identity,
                 command_fingerprint: fp,
-                port: svc.port,
+                port: effective_port,
                 started_at,
                 lan_was_active: lan_active,
                 original_bind_host: original_bind_host.clone(),
@@ -471,8 +520,11 @@ impl ProcessSupervisor {
                 probe_healthy: None,
                 probe_detail: None,
                 lan_active,
-                lan_url,
-                active_url: svc.browser_url(),
+                lan_url: lan_url.clone(),
+                active_url: lan_url
+                    .or_else(|| effective_override_url.map(str::to_string))
+                    .or_else(|| svc.browser_url()),
+                active_port: effective_port,
             };
             self.statuses
                 .write()
