@@ -32,10 +32,11 @@ use crate::security::env_file::{discover_env_files, load_env_file_views};
 use crate::shell_env::LoginShellEnv;
 use crate::system::{
     ConflictResolution, DockerStatusReport, PortAvailability, PortListener, SystemServiceStatus,
-    build_dependency_plan, check_port_availability, detect_docker_status, discover_listening_ports,
-    discover_system_services, inspect_system_service, query_launchctl_snapshot,
-    restart_system_service, run_probe_once, start_system_service, stop_conflicting_owned_process,
-    stop_system_service, transitive_dependents, wait_until_ready,
+    build_dependency_plan, build_dynamic_port_plan, check_port_availability, detect_docker_status,
+    discover_listening_ports, discover_system_services, find_next_free_port_avoiding,
+    inspect_system_service, query_launchctl_snapshot, restart_system_service, rewrite_probe_port,
+    run_probe_once, start_system_service, stop_conflicting_owned_process, stop_system_service,
+    supports_dynamic_port, transitive_dependents, wait_until_ready,
 };
 use chrono::Utc;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1438,8 +1439,22 @@ async fn handle_command(state: &Arc<EngineState>, cmd: EngineCommand) {
                 }
                 b.app.lan.enabled
             };
-            let plan = match build_lan_activation_plan(&svc, lan_globally_enabled, confirmed, None)
+            let current_status = state.supervisor.status(&service_id).await;
+            let mut lan_target_svc = svc.clone();
+            if let Some(active_port) = current_status.active_port
+                && svc.port != Some(active_port)
             {
+                let dplan = build_dynamic_port_plan(&svc, active_port);
+                lan_target_svc.port = Some(active_port);
+                lan_target_svc.args = dplan.modified_args;
+                lan_target_svc.env.extend(dplan.extra_env);
+            }
+            let plan = match build_lan_activation_plan(
+                &lan_target_svc,
+                lan_globally_enabled,
+                confirmed,
+                None,
+            ) {
                 Ok(p) => p,
                 Err(e) => {
                     send_toast(state, e.to_string(), true).await;
@@ -1448,7 +1463,7 @@ async fn handle_command(state: &Arc<EngineState>, cmd: EngineCommand) {
             };
             // Restart service with LAN bind override after validation succeeded.
             let _ = state.supervisor.stop_service(&service_id).await;
-            let mut lan_svc = svc.clone();
+            let mut lan_svc = lan_target_svc;
             lan_svc.args = plan.modified_args.clone();
             lan_svc.url = Some(plan.lan_url.clone());
             approve_service(
@@ -1624,6 +1639,7 @@ async fn start_services_ordered(state: &Arc<EngineState>, targets: &[String]) ->
     let sys_defs = current_system_service_defs(state).await;
     let mut failed: BTreeSet<String> = BTreeSet::new();
     let mut blocked: BTreeSet<String> = BTreeSet::new();
+    let mut reserved_ports: BTreeSet<u16> = BTreeSet::new();
 
     for wave in plan.startup_waves {
         for sid in wave {
@@ -1682,40 +1698,94 @@ async fn start_services_ordered(state: &Arc<EngineState>, targets: &[String]) ->
                 continue;
             }
 
-            // Non-destructive port conflict check before launching if not already running.
+            // Non-destructive port check before launching; dynamically pick the next free port
+            // when `auto_reassign_port` is enabled and the framework supports port overrides.
+            let auto_reassign = state.bundle.read().await.app.general.auto_reassign_port;
+            let mut dynamic_override: Option<(Vec<String>, u16, String)> = None;
+            let mut dynamic_env = BTreeMap::new();
+            let mut effective_probe = svc.readiness_probe.clone();
+
             if let Some(port) = svc.port
                 && !state.supervisor.is_running(&sid).await
             {
                 let pids = collect_managed_pids(state).await;
+                let already_reserved = reserved_ports.contains(&port);
                 let avail = check_port_availability(port, &all_svcs, &pids);
-                if !avail.available {
-                    let owner = avail
-                        .listeners
-                        .first()
-                        .map(|l| format!("{} (pid {})", l.process_name, l.pid))
-                        .unwrap_or_else(|| "another process".into());
-                    state
-                        .supervisor
-                        .set_status_state(
-                            &sid,
-                            ServiceLifecycle::PortConflict,
-                            Some(format!("Port {port} is already in use by {owner}")),
+                if already_reserved || !avail.available {
+                    let owner = if already_reserved {
+                        "another service starting in this batch".into()
+                    } else {
+                        avail
+                            .listeners
+                            .first()
+                            .map(|l| format!("{} (pid {})", l.process_name, l.pid))
+                            .unwrap_or_else(|| "another process".into())
+                    };
+                    if auto_reassign
+                        && supports_dynamic_port(&svc)
+                        && let Some(new_port) = find_next_free_port_avoiding(
+                            port.saturating_add(1),
+                            200,
+                            &reserved_ports,
+                        )
+                    {
+                        reserved_ports.insert(new_port);
+                        let plan = build_dynamic_port_plan(&svc, new_port);
+                        dynamic_env = plan.extra_env;
+                        if let Some(ref probe) = svc.readiness_probe {
+                            effective_probe = Some(rewrite_probe_port(probe, port, new_port));
+                        }
+                        dynamic_override = Some((plan.modified_args, new_port, plan.active_url));
+                        state.audit.record(
+                            "ports",
+                            "auto_reassign_port",
+                            format!("{} {} -> {}", svc.name, port, new_port),
+                            true,
+                        );
+                        send_toast(
+                            state,
+                            format!(
+                                "Port {port} is busy ({owner}). Started '{}' dynamically on port {new_port}.",
+                                svc.name
+                            ),
+                            false,
                         )
                         .await;
-                    failed.insert(sid.clone());
-                    blocked.extend(transitive_dependents(&sid, &deps_map));
-                    continue;
+                    } else {
+                        state
+                            .supervisor
+                            .set_status_state(
+                                &sid,
+                                ServiceLifecycle::PortConflict,
+                                Some(format!("Port {port} is already in use by {owner}")),
+                            )
+                            .await;
+                        failed.insert(sid.clone());
+                        blocked.extend(transitive_dependents(&sid, &deps_map));
+                        continue;
+                    }
+                } else {
+                    reserved_ports.insert(port);
                 }
             }
 
             let base_env = build_project_env(state, &rt_cfg).await;
             match state
                 .supervisor
-                .start_service(&svc, &base_env, &BTreeMap::new(), false, None, None, false)
+                .start_service_with_port_override(
+                    &svc,
+                    &base_env,
+                    &dynamic_env,
+                    false,
+                    None,
+                    None,
+                    false,
+                    dynamic_override,
+                )
                 .await
             {
                 Ok(_) => {
-                    if let Some(ref probe) = svc.readiness_probe {
+                    if let Some(ref probe) = effective_probe {
                         let outcome = wait_until_ready(probe).await;
                         state
                             .supervisor

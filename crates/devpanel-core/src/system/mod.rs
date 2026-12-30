@@ -11,8 +11,9 @@ pub use launchd::{
     query_launchctl_snapshot, restart_system_service, start_system_service, stop_system_service,
 };
 pub use ports::{
-    ConflictResolution, IpFamily, PortAvailability, PortListener, TransportProto,
-    check_port_availability, discover_listening_ports, find_next_free_port,
-    stop_conflicting_owned_process,
+    ConflictResolution, DynamicPortPlan, IpFamily, PortAvailability, PortListener, TransportProto,
+    build_dynamic_port_plan, check_port_availability, discover_listening_ports,
+    find_next_free_port, find_next_free_port_avoiding, rewrite_probe_port,
+    stop_conflicting_owned_process, supports_dynamic_port,
 };
 pub use probes::{ProbeOutcome, run_probe_once, wait_until_ready};

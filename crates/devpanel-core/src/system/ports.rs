@@ -365,18 +365,297 @@ pub fn check_port_availability(
 
 /// Finds the next available non-privileged TCP port starting from `start_port`.
 pub fn find_next_free_port(start_port: u16, max_scan: u16) -> Option<u16> {
+    find_next_free_port_avoiding(start_port, max_scan, &std::collections::BTreeSet::new())
+}
+
+/// Finds the next available non-privileged TCP port starting from `start_port`, skipping any
+/// ports already reserved by sibling services launching in the same batch.
+pub fn find_next_free_port_avoiding(
+    start_port: u16,
+    max_scan: u16,
+    avoid: &std::collections::BTreeSet<u16>,
+) -> Option<u16> {
     let start = start_port.max(1024);
     for offset in 0..max_scan {
         let candidate = start.checked_add(offset)?;
-        let v4 =
+        if avoid.contains(&candidate) {
+            continue;
+        }
+        let v4_loop =
             TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), candidate)).is_ok();
-        let v6 =
+        let v6_loop =
             TcpListener::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), candidate)).is_ok();
-        if v4 && v6 {
+        let v4_any = TcpListener::bind(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            candidate,
+        ))
+        .is_ok();
+        if v4_loop && v6_loop && v4_any {
             return Some(candidate);
         }
     }
     None
+}
+
+/// Runtime-only port reassignment plan (never mutates saved `projects.toml` or approval hashes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicPortPlan {
+    pub original_port: Option<u16>,
+    pub new_port: u16,
+    pub modified_args: Vec<String>,
+    pub extra_env: BTreeMap<String, String>,
+    pub active_url: String,
+}
+
+/// Returns `false` for stacks whose ports are owned by external container specs
+/// (e.g., Docker Compose YAML mappings) and cannot be safely overridden via CLI/env alone.
+pub fn supports_dynamic_port(svc: &ServiceConfig) -> bool {
+    !matches!(svc.stack, Some(crate::models::StackKind::DockerCompose))
+}
+
+/// Builds a stack-accurate runtime port override using each framework's official CLI flag
+/// and environment variable (without modifying project files or saved approvals).
+pub fn build_dynamic_port_plan(svc: &ServiceConfig, new_port: u16) -> DynamicPortPlan {
+    use crate::models::StackKind;
+
+    let mut args = svc.args.clone();
+    let mut env = BTreeMap::new();
+    let port_str = new_port.to_string();
+    let is_npm = std::path::Path::new(&svc.command)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&svc.command)
+        == "npm";
+
+    match svc.stack.as_ref() {
+        Some(StackKind::NextJs) => {
+            env.insert("PORT".into(), port_str.clone());
+            if is_npm && !args.iter().any(|a| a == "--") {
+                args.push("--".into());
+            }
+            replace_or_push_port_flag(&mut args, "-p", &port_str);
+        }
+        Some(StackKind::Vite) => {
+            env.insert("PORT".into(), port_str.clone());
+            if is_npm && !args.iter().any(|a| a == "--") {
+                args.push("--".into());
+            }
+            replace_or_push_port_flag(&mut args, "--port", &port_str);
+            if !args.iter().any(|a| a == "--strictPort") {
+                args.push("--strictPort".into());
+            }
+        }
+        Some(StackKind::Expo) => {
+            env.insert("PORT".into(), port_str.clone());
+            env.insert("RCT_METRO_PORT".into(), port_str.clone());
+            if is_npm && !args.iter().any(|a| a == "--") {
+                args.push("--".into());
+            }
+            replace_or_push_port_flag(&mut args, "--port", &port_str);
+        }
+        Some(StackKind::ReactNative) => {
+            env.insert("RCT_METRO_PORT".into(), port_str.clone());
+            if is_npm && !args.iter().any(|a| a == "--") {
+                args.push("--".into());
+            }
+            replace_or_push_port_flag(&mut args, "--port", &port_str);
+        }
+        Some(StackKind::Laravel) => {
+            if args.iter().any(|a| a == "reverb:start") {
+                env.insert("REVERB_SERVER_PORT".into(), port_str.clone());
+            } else {
+                env.insert("SERVER_PORT".into(), port_str.clone());
+            }
+            replace_or_push_eq_flag(&mut args, "--port=", &port_str);
+        }
+        Some(StackKind::PhpBuiltin) => {
+            for i in 0..args.len().saturating_sub(1) {
+                if args[i] == "-S" {
+                    let host = args[i + 1]
+                        .rsplit_once(':')
+                        .map(|(h, _)| h)
+                        .unwrap_or("127.0.0.1");
+                    args[i + 1] = format!("{host}:{new_port}");
+                }
+            }
+        }
+        Some(StackKind::SpringBoot) => {
+            // Official Spring Boot relaxed binding handles SERVER_PORT cleanly across Maven & Gradle.
+            env.insert("SERVER_PORT".into(), port_str.clone());
+            let mut replaced = false;
+            for arg in &mut args {
+                if arg.starts_with("--server.port=") {
+                    *arg = format!("--server.port={new_port}");
+                    replaced = true;
+                } else if let Some(rest) = arg.strip_prefix("-Dspring-boot.run.arguments=") {
+                    if rest.contains("--server.port=") {
+                        *arg = format!(
+                            "-Dspring-boot.run.arguments={}",
+                            replace_inline_port(rest, "--server.port=", new_port)
+                        );
+                    } else {
+                        *arg =
+                            format!("-Dspring-boot.run.arguments={rest} --server.port={new_port}");
+                    }
+                    replaced = true;
+                } else if let Some(rest) = arg.strip_prefix("--args=") {
+                    if rest.contains("--server.port=") {
+                        *arg = format!(
+                            "--args={}",
+                            replace_inline_port(rest, "--server.port=", new_port)
+                        );
+                    } else {
+                        *arg = format!("--args={rest} --server.port={new_port}");
+                    }
+                    replaced = true;
+                }
+            }
+            if !replaced {
+                if svc.command.contains("mvn") {
+                    args.push(format!(
+                        "-Dspring-boot.run.arguments=--server.port={new_port}"
+                    ));
+                } else if svc.command.contains("gradle") {
+                    args.push(format!("--args=--server.port={new_port}"));
+                }
+            }
+        }
+        Some(StackKind::RustCargo | StackKind::RustCargoWatch) => {
+            env.insert("PORT".into(), port_str.clone());
+            env.insert("ROCKET_PORT".into(), port_str.clone());
+            if svc.command == "trunk" {
+                replace_or_push_port_flag(&mut args, "--port", &port_str);
+            }
+        }
+        Some(StackKind::FastApi) => {
+            replace_or_push_port_flag(&mut args, "--port", &port_str);
+        }
+        Some(StackKind::Flask) => {
+            env.insert("FLASK_RUN_PORT".into(), port_str.clone());
+            replace_or_push_port_flag(&mut args, "--port", &port_str);
+        }
+        Some(StackKind::Django) => {
+            let mut replaced = false;
+            for arg in &mut args {
+                if let Some((h, p)) = arg.rsplit_once(':')
+                    && p.chars().all(|c| c.is_ascii_digit())
+                    && !h.is_empty()
+                {
+                    *arg = format!("{h}:{new_port}");
+                    replaced = true;
+                }
+            }
+            if !replaced {
+                args.push(format!("127.0.0.1:{new_port}"));
+            }
+        }
+        Some(StackKind::MkDocs) => {
+            let mut replaced = false;
+            for i in 0..args.len().saturating_sub(1) {
+                if args[i] == "--dev-addr" {
+                    let host = args[i + 1]
+                        .rsplit_once(':')
+                        .map(|(h, _)| h)
+                        .unwrap_or("127.0.0.1");
+                    args[i + 1] = format!("{host}:{new_port}");
+                    replaced = true;
+                }
+            }
+            if !replaced {
+                args.push("--dev-addr".into());
+                args.push(format!("127.0.0.1:{new_port}"));
+            }
+        }
+        Some(StackKind::StaticSite) => {
+            if let Some(idx) = args.iter().position(|a| a == "http.server")
+                && let Some(slot) = args.get_mut(idx + 1)
+                && slot.chars().all(|c| c.is_ascii_digit())
+            {
+                *slot = port_str.clone();
+            } else {
+                args.push(port_str.clone());
+            }
+        }
+        _ => {
+            env.insert("PORT".into(), port_str.clone());
+        }
+    }
+
+    DynamicPortPlan {
+        original_port: svc.port,
+        new_port,
+        modified_args: args,
+        extra_env: env,
+        active_url: format!("http://127.0.0.1:{new_port}"),
+    }
+}
+
+/// Rewrites a service's readiness probe target to match a dynamically assigned port.
+pub fn rewrite_probe_port(
+    probe: &crate::models::ReadinessProbe,
+    old_port: u16,
+    new_port: u16,
+) -> crate::models::ReadinessProbe {
+    let mut updated = probe.clone();
+    match &mut updated {
+        crate::models::ReadinessProbe::Tcp { port, .. } => {
+            if *port == old_port {
+                *port = new_port;
+            }
+        }
+        crate::models::ReadinessProbe::Http { url, .. } => {
+            let needle = format!(":{old_port}");
+            if let Some(pos) = url.find(&needle) {
+                let after = pos + needle.len();
+                if url[after..].is_empty() || url[after..].starts_with('/') {
+                    url.replace_range(pos..after, &format!(":{new_port}"));
+                }
+            }
+        }
+    }
+    updated
+}
+
+fn replace_or_push_port_flag(args: &mut Vec<String>, flag: &str, value: &str) {
+    for i in 0..args.len() {
+        if args[i] == flag {
+            if i + 1 < args.len() {
+                args[i + 1] = value.to_string();
+            } else {
+                args.push(value.to_string());
+            }
+            return;
+        }
+        if args[i].starts_with(&format!("{flag}=")) {
+            args[i] = format!("{flag}={value}");
+            return;
+        }
+    }
+    args.push(flag.to_string());
+    args.push(value.to_string());
+}
+
+fn replace_or_push_eq_flag(args: &mut Vec<String>, prefix: &str, value: &str) {
+    for arg in args.iter_mut() {
+        if arg.starts_with(prefix) {
+            *arg = format!("{prefix}{value}");
+            return;
+        }
+    }
+    args.push(format!("{prefix}{value}"));
+}
+
+fn replace_inline_port(raw: &str, prefix: &str, new_port: u16) -> String {
+    raw.split_whitespace()
+        .map(|tok| {
+            if tok.starts_with(prefix) {
+                format!("{prefix}{new_port}")
+            } else {
+                tok.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Stops an explicitly confirmed, user-owned external process holding a conflicting port.
@@ -396,5 +675,181 @@ pub fn stop_conflicting_owned_process(identity: &ProcessIdentity) -> Result<()> 
             "Failed to send SIGTERM to pid {}: {e}",
             live.pid
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{ApprovalRecord, CommandSource, ReadinessProbe, StackKind};
+    use std::path::PathBuf;
+
+    fn sample_svc(stack: StackKind, cmd: &str, args: &[&str], port: u16) -> ServiceConfig {
+        ServiceConfig {
+            id: "s1".into(),
+            project_id: "p1".into(),
+            name: "svc".into(),
+            stack: Some(stack),
+            command: cmd.into(),
+            args: args.iter().map(|s| (*s).to_string()).collect(),
+            use_shell: false,
+            cwd: PathBuf::from("."),
+            port: Some(port),
+            url: Some(format!("http://127.0.0.1:{port}")),
+            env: BTreeMap::new(),
+            env_file: None,
+            depends_on: Vec::new(),
+            readiness_probe: None,
+            restart_policy: None,
+            lan_config: Default::default(),
+            source: CommandSource::UserCreated,
+            approval: ApprovalRecord::default(),
+            auto_open_browser: false,
+            color_hint: None,
+        }
+    }
+
+    #[test]
+    fn find_next_free_port_skips_bound_and_reserved_ports() {
+        let held = TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_port = held.local_addr().unwrap().port();
+        let mut avoid = std::collections::BTreeSet::new();
+        avoid.insert(busy_port.saturating_add(1));
+        let picked = find_next_free_port_avoiding(busy_port, 50, &avoid).unwrap();
+        assert_ne!(picked, busy_port);
+        assert_ne!(picked, busy_port.saturating_add(1));
+    }
+
+    #[test]
+    fn dynamic_port_plan_uses_official_flags_across_all_stacks() {
+        let next = build_dynamic_port_plan(
+            &sample_svc(StackKind::NextJs, "npm", &["run", "dev"], 3000),
+            3001,
+        );
+        assert_eq!(next.modified_args, ["run", "dev", "--", "-p", "3001"]);
+        assert_eq!(next.extra_env.get("PORT").map(String::as_str), Some("3001"));
+
+        let vite =
+            build_dynamic_port_plan(&sample_svc(StackKind::Vite, "pnpm", &["dev"], 5173), 5174);
+        assert_eq!(
+            vite.modified_args,
+            ["dev", "--port", "5174", "--strictPort"]
+        );
+
+        let expo = build_dynamic_port_plan(
+            &sample_svc(StackKind::Expo, "npm", &["run", "start"], 8081),
+            8082,
+        );
+        assert_eq!(
+            expo.extra_env.get("RCT_METRO_PORT").map(String::as_str),
+            Some("8082")
+        );
+        assert!(
+            expo.modified_args
+                .windows(2)
+                .any(|w| w == ["--port", "8082"])
+        );
+
+        let lar = build_dynamic_port_plan(
+            &sample_svc(
+                StackKind::Laravel,
+                "php",
+                &["artisan", "serve", "--host=127.0.0.1", "--port=8000"],
+                8000,
+            ),
+            8001,
+        );
+        assert!(lar.modified_args.contains(&"--port=8001".to_string()));
+        assert_eq!(
+            lar.extra_env.get("SERVER_PORT").map(String::as_str),
+            Some("8001")
+        );
+
+        let php = build_dynamic_port_plan(
+            &sample_svc(
+                StackKind::PhpBuiltin,
+                "php",
+                &["-S", "127.0.0.1:8080", "-t", "public"],
+                8080,
+            ),
+            8085,
+        );
+        assert!(php.modified_args.contains(&"127.0.0.1:8085".to_string()));
+
+        let spring = build_dynamic_port_plan(
+            &sample_svc(StackKind::SpringBoot, "./mvnw", &["spring-boot:run"], 8080),
+            8090,
+        );
+        assert_eq!(
+            spring.extra_env.get("SERVER_PORT").map(String::as_str),
+            Some("8090")
+        );
+        assert!(
+            spring
+                .modified_args
+                .iter()
+                .any(|a| a.contains("--server.port=8090"))
+        );
+
+        let django = build_dynamic_port_plan(
+            &sample_svc(
+                StackKind::Django,
+                "python3",
+                &["manage.py", "runserver", "127.0.0.1:8000"],
+                8000,
+            ),
+            8002,
+        );
+        assert!(django.modified_args.contains(&"127.0.0.1:8002".to_string()));
+
+        let mkdocs = build_dynamic_port_plan(
+            &sample_svc(
+                StackKind::MkDocs,
+                "mkdocs",
+                &["serve", "--dev-addr", "127.0.0.1:8000"],
+                8000,
+            ),
+            8003,
+        );
+        assert!(mkdocs.modified_args.contains(&"127.0.0.1:8003".to_string()));
+
+        let static_site = build_dynamic_port_plan(
+            &sample_svc(
+                StackKind::StaticSite,
+                "python3",
+                &["-m", "http.server", "8080", "--bind", "127.0.0.1"],
+                8080,
+            ),
+            8089,
+        );
+        assert_eq!(static_site.modified_args[2], "8089");
+
+        let compose = sample_svc(StackKind::DockerCompose, "docker", &["compose", "up"], 5432);
+        assert!(!supports_dynamic_port(&compose));
+
+        let probe = ReadinessProbe::Http {
+            url: "http://127.0.0.1:3000/health".into(),
+            expected_status_min: 200,
+            expected_status_max: 299,
+            timeout_ms: 1000,
+            interval_ms: 200,
+            max_wait_ms: 5000,
+        };
+        let rewritten = rewrite_probe_port(&probe, 3000, 3001);
+        assert!(matches!(
+            rewritten,
+            ReadinessProbe::Http { ref url, .. } if url == "http://127.0.0.1:3001/health"
+        ));
+        let tcp_probe = ReadinessProbe::Tcp {
+            host: "127.0.0.1".into(),
+            port: 3000,
+            timeout_ms: 1000,
+            interval_ms: 200,
+            max_wait_ms: 5000,
+        };
+        assert!(matches!(
+            rewrite_probe_port(&tcp_probe, 3000, 3005),
+            ReadinessProbe::Tcp { port: 3005, .. }
+        ));
     }
 }

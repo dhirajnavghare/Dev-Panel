@@ -1182,9 +1182,10 @@ fn render_stack_workbench_card(
         .as_ref()
         .and_then(|s| snap.statuses.get(&s.id))
         .cloned();
-    let active_port = primary_svc
+    let active_port = primary_status
         .as_ref()
-        .and_then(|s| s.port)
+        .and_then(|st| st.active_port)
+        .or_else(|| primary_svc.as_ref().and_then(|s| s.port))
         .or(wb.default_port);
 
     let match_ids: std::collections::BTreeSet<&str> =
@@ -1479,7 +1480,11 @@ fn render_expo_dev_card(
     let is_running = metro_status
         .as_ref()
         .is_some_and(|st| st.lifecycle.is_active());
-    let port = metro_svc.as_ref().and_then(|s| s.port).unwrap_or(8081);
+    let port = metro_status
+        .as_ref()
+        .and_then(|st| st.active_port)
+        .or_else(|| metro_svc.as_ref().and_then(|s| s.port))
+        .unwrap_or(8081);
     let needs_upgrade = !project
         .detected_stacks
         .iter()
@@ -1809,7 +1814,20 @@ pub fn render_service_row(
                         status_badge(ui, Icon::Layers, stack.display_name(), p.accent);
                     }
                     if let Some(port) = svc.port {
-                        status_badge(ui, Icon::Ports, &format!(":{port}"), p.info);
+                        if let Some(active) = st.active_port
+                            && active != port
+                        {
+                            status_badge(
+                                ui,
+                                Icon::Ports,
+                                &format!("Auto :{active} (was :{port})"),
+                                p.warn,
+                            );
+                        } else {
+                            status_badge(ui, Icon::Ports, &format!(":{port}"), p.info);
+                        }
+                    } else if let Some(active) = st.active_port {
+                        status_badge(ui, Icon::Ports, &format!(":{active}"), p.info);
                     }
                     if st.lan_active {
                         status_badge(ui, Icon::QrCode, "LAN Exposed", p.warn);
@@ -1911,7 +1929,7 @@ pub fn render_service_row(
                     app.drawer_tab = DrawerTab::ServiceLogs;
                     app.drawer_service_id = Some(svc.id.clone());
                 }
-                if let Some(port) = svc.port {
+                if let Some(port) = st.active_port.or(svc.port) {
                     if st.lan_active {
                         if secondary_button(ui, p, Some(Icon::Shield), "Restore Local").clicked() {
                             let _ = app.engine.send(EngineCommand::RestoreLocalhostForService {

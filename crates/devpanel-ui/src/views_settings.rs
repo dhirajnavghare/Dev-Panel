@@ -494,6 +494,18 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                         form_row(
                             ui,
                             p,
+                            "Auto-switch port when busy",
+                            "Automatically launch services on the next free local port without modifying project files or saved approvals.",
+                            |ui| {
+                                changed |= ui
+                                    .checkbox(&mut cfg.general.auto_reassign_port, "")
+                                    .changed();
+                            },
+                        );
+                        ui.separator();
+                        form_row(
+                            ui,
+                            p,
                             "Refresh environment now",
                             "Re-reads your login shell and rescans Node.js & Java managers.",
                             |ui| {
