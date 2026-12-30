@@ -237,9 +237,10 @@ pub struct DevPanelApp {
     pub drawer_stream_filter: Option<LogStream>,
     pub drawer_logs: Vec<LogEntry>,
     pub merged_logs: Vec<LogEntry>,
-    pub expo_logs: Vec<LogEntry>,
+    pub workbench_logs: Vec<LogEntry>,
     pub expo_qr_show_http: bool,
     pub expo_info_cache: BTreeMap<String, Option<devpanel_core::expo::ExpoProjectInfo>>,
+    pub workbench_cache: BTreeMap<String, Vec<devpanel_core::stack_workbench::StackWorkbenchInfo>>,
     pub bg_toast_tx: std::sync::mpsc::Sender<(String, bool)>,
     bg_toast_rx: std::sync::mpsc::Receiver<(String, bool)>,
     pub log_search: String,
@@ -375,9 +376,10 @@ impl DevPanelApp {
             drawer_stream_filter: None,
             drawer_logs: Vec::new(),
             merged_logs: Vec::new(),
-            expo_logs: Vec::new(),
+            workbench_logs: Vec::new(),
             expo_qr_show_http: false,
             expo_info_cache: BTreeMap::new(),
+            workbench_cache: BTreeMap::new(),
             bg_toast_tx,
             bg_toast_rx,
             log_search: String::new(),
@@ -511,8 +513,8 @@ impl DevPanelApp {
                         self.drawer_logs = entries;
                     } else if tag == "merged" {
                         self.merged_logs = entries;
-                    } else if tag == "expo" {
-                        self.expo_logs = entries;
+                    } else if tag == "workbench" {
+                        self.workbench_logs = entries;
                     }
                 }
                 EngineEvent::ActionUpdated(exec) => {
@@ -896,33 +898,34 @@ impl DevPanelApp {
         {
             self.fetch_merged_logs_now();
         }
-        // Poll logs gently for running Expo/React Native Metro service to extract live exp:// / tunnel URLs.
+        // Poll logs gently for active services in the selected project so every
+        // stack workbench (Expo/RN, Next.js, Vite, Laravel, PHP, Spring Boot, Rust, Docker)
+        // displays live parsed dev URLs and tunnel URLs.
         if self.active_view == NavView::Projects
             && let Some(ref pid) = self.selected_project_id
-            && let Some(Some(info)) = self.expo_info_cache.get(pid)
-            && (info.is_expo || info.is_react_native)
             && let Some(ref snap) = self.snap
             && let Some(proj) = snap.projects.iter().find(|p| &p.id == pid)
-            && let Some(svc) = proj.services.iter().find(|s| {
-                s.stack
-                    .as_ref()
-                    .is_some_and(devpanel_core::models::StackKind::is_mobile_metro)
-                    || s.name.contains("start")
-                    || s.args.iter().any(|a| a == "start")
-            })
-            && snap
-                .statuses
-                .get(&svc.id)
-                .is_some_and(|st| st.lifecycle.is_active())
         {
-            let _ = self.engine.send(EngineCommand::QueryLogs {
-                tag: "expo".into(),
-                query: LogQuery {
-                    service_ids: Some(vec![svc.id.clone()]),
-                    limit: 120,
-                    ..Default::default()
-                },
-            });
+            let active_ids: Vec<String> = proj
+                .services
+                .iter()
+                .filter(|s| {
+                    snap.statuses
+                        .get(&s.id)
+                        .is_some_and(|st| st.lifecycle.is_active())
+                })
+                .map(|s| s.id.clone())
+                .collect();
+            if !active_ids.is_empty() {
+                let _ = self.engine.send(EngineCommand::QueryLogs {
+                    tag: "workbench".into(),
+                    query: LogQuery {
+                        service_ids: Some(active_ids),
+                        limit: 200,
+                        ..Default::default()
+                    },
+                });
+            }
         }
     }
 

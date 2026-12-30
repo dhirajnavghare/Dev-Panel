@@ -331,10 +331,37 @@ fn detect_java_maven(
         false,
     ));
     actions.push(repo_action(
+        "Maven Clean Compile",
+        "Clean build output and compile all sources",
+        mvn_bin,
+        &["clean", "compile"],
+        StackKind::JavaMaven,
+        Some(root.to_owned()),
+        false,
+    ));
+    actions.push(repo_action(
         "Maven Package (skip tests)",
         "Package JAR artifact without running tests",
         mvn_bin,
         &["package", "-DskipTests"],
+        StackKind::JavaMaven,
+        Some(root.to_owned()),
+        false,
+    ));
+    actions.push(repo_action(
+        "Maven Verify",
+        "Run verification lifecycle checks and integration tests",
+        mvn_bin,
+        &["verify"],
+        StackKind::JavaMaven,
+        Some(root.to_owned()),
+        false,
+    ));
+    actions.push(repo_action(
+        "Dependency Tree",
+        "Print resolved Maven dependency tree",
+        mvn_bin,
+        &["dependency:tree"],
         StackKind::JavaMaven,
         Some(root.to_owned()),
         false,
@@ -487,6 +514,42 @@ fn detect_java_gradle(
         "Run tests with Gradle",
         gradle_bin,
         &["test"],
+        StackKind::JavaGradle,
+        Some(root.to_owned()),
+        false,
+    ));
+    actions.push(repo_action(
+        "Gradle Build",
+        "Compile, test, and assemble project artifacts",
+        gradle_bin,
+        &["build"],
+        StackKind::JavaGradle,
+        Some(root.to_owned()),
+        false,
+    ));
+    actions.push(repo_action(
+        "Gradle Check",
+        "Run Gradle verification tasks (tests & checks)",
+        gradle_bin,
+        &["check"],
+        StackKind::JavaGradle,
+        Some(root.to_owned()),
+        false,
+    ));
+    actions.push(repo_action(
+        "Gradle Dependencies",
+        "Display Gradle dependency graph",
+        gradle_bin,
+        &["dependencies"],
+        StackKind::JavaGradle,
+        Some(root.to_owned()),
+        false,
+    ));
+    actions.push(repo_action(
+        "Gradle Clean Build",
+        "Clean build cache and run a full Gradle build",
+        gradle_bin,
+        &["clean", "build"],
         StackKind::JavaGradle,
         Some(root.to_owned()),
         false,
@@ -673,6 +736,91 @@ fn detect_node_workspace(
                     Some(dir.clone()),
                     false,
                 ));
+            }
+            if dir == root && !is_expo && !is_react_native {
+                let mut added_names = Vec::new();
+                let mut push_web_script =
+                    |acts: &mut Vec<CustomAction>, script: &str, title: &str, desc: &str| {
+                        if scripts.contains_key(script) && !added_names.contains(&title.to_string())
+                        {
+                            let args: Vec<&str> = match pm_bin {
+                                "npm" | "bun" => vec!["run", script],
+                                _ => vec![script],
+                            };
+                            acts.push(repo_action(
+                                title,
+                                desc,
+                                pm_bin,
+                                &args,
+                                svc_stack.clone(),
+                                Some(dir.clone()),
+                                false,
+                            ));
+                            added_names.push(title.to_string());
+                        }
+                    };
+                for (script, title, desc) in [
+                    ("typecheck", "Typecheck", "Run TypeScript type check"),
+                    ("type-check", "Typecheck", "Run TypeScript type check"),
+                    (
+                        "preview",
+                        "Preview Build",
+                        "Preview production build locally",
+                    ),
+                    ("format", "Format", "Format source files"),
+                    ("fmt", "Format", "Format source files"),
+                    ("format:check", "Format Check", "Check code formatting"),
+                    ("lint:strict", "Strict Lint", "Run strict linter check"),
+                    ("test:e2e", "E2E Tests", "Run end-to-end tests"),
+                    ("e2e", "E2E Tests", "Run end-to-end tests"),
+                    ("db:generate", "DB Generate", "Generate database client"),
+                    ("prisma:generate", "DB Generate", "Generate Prisma client"),
+                    ("db:migrate", "DB Migrate", "Run database migrations"),
+                    ("prisma:migrate", "DB Migrate", "Run Prisma migrations"),
+                    ("db:push", "DB Push", "Push database schema changes"),
+                    ("prisma:push", "DB Push", "Push Prisma schema changes"),
+                    ("db:studio", "DB Studio", "Launch database studio UI"),
+                    ("prisma:studio", "DB Studio", "Launch Prisma Studio UI"),
+                ] {
+                    push_web_script(actions, script, title, desc);
+                }
+                if (deps_contains("typescript") || dir.join("tsconfig.json").is_file())
+                    && !added_names.contains(&"Typecheck".to_string())
+                {
+                    actions.push(repo_action(
+                        "Typecheck",
+                        "Run TypeScript compiler check without emitting files",
+                        "npx",
+                        &["tsc", "--noEmit"],
+                        svc_stack.clone(),
+                        Some(dir.clone()),
+                        false,
+                    ));
+                }
+                if (deps_contains("prisma") || dir.join("prisma/schema.prisma").is_file())
+                    && dir.join("prisma/schema.prisma").is_file()
+                {
+                    actions.push(repo_action(
+                        "Prisma Validate",
+                        "Validate Prisma schema syntax and relations",
+                        "npx",
+                        &["prisma", "validate"],
+                        svc_stack.clone(),
+                        Some(dir.clone()),
+                        false,
+                    ));
+                }
+                if is_next {
+                    actions.push(repo_action(
+                        "Next Typegen",
+                        "Generate Next.js typed route definitions",
+                        "npx",
+                        &["next", "typegen"],
+                        StackKind::NextJs,
+                        Some(dir.clone()),
+                        false,
+                    ));
+                }
             }
             if dir == root && (is_expo || is_react_native) {
                 let push_script =
@@ -955,6 +1103,54 @@ fn detect_php(
             false,
         ));
         actions.push(repo_action(
+            "Migrate Status",
+            "Inspect status of each database migration",
+            "php",
+            &["artisan", "migrate:status"],
+            StackKind::Laravel,
+            Some(root.to_owned()),
+            false,
+        ));
+        actions.push(repo_action(
+            "Route List",
+            "Display registered Laravel routes",
+            "php",
+            &["artisan", "route:list"],
+            StackKind::Laravel,
+            Some(root.to_owned()),
+            false,
+        ));
+        actions.push(repo_action(
+            "App About",
+            "Show Laravel environment, driver & cache summary",
+            "php",
+            &["artisan", "about"],
+            StackKind::Laravel,
+            Some(root.to_owned()),
+            false,
+        ));
+        if composer_raw.contains("pestphp/pest") {
+            actions.push(repo_action(
+                "Artisan Test",
+                "Run Laravel test suite via Pest",
+                "./vendor/bin/pest",
+                &[],
+                StackKind::Laravel,
+                Some(root.to_owned()),
+                false,
+            ));
+        } else {
+            actions.push(repo_action(
+                "Artisan Test",
+                "Run Laravel automated test suite",
+                "php",
+                &["artisan", "test"],
+                StackKind::Laravel,
+                Some(root.to_owned()),
+                false,
+            ));
+        }
+        actions.push(repo_action(
             "Optimize Clear",
             "Clear cached Laravel config, routes, and views",
             "php",
@@ -963,6 +1159,46 @@ fn detect_php(
             Some(root.to_owned()),
             false,
         ));
+        actions.push(repo_action(
+            "Config Clear",
+            "Remove Laravel configuration cache file",
+            "php",
+            &["artisan", "config:clear"],
+            StackKind::Laravel,
+            Some(root.to_owned()),
+            false,
+        ));
+        actions.push(repo_action(
+            "Cache Clear",
+            "Flush Laravel application cache",
+            "php",
+            &["artisan", "cache:clear"],
+            StackKind::Laravel,
+            Some(root.to_owned()),
+            false,
+        ));
+        if composer_raw.contains("laravel/pint") {
+            actions.push(repo_action(
+                "Pint Check",
+                "Check PHP code style with Laravel Pint (read-only)",
+                "./vendor/bin/pint",
+                &["--test"],
+                StackKind::Laravel,
+                Some(root.to_owned()),
+                false,
+            ));
+        }
+        if root.join("composer.json").is_file() {
+            actions.push(repo_action(
+                "Composer Validate",
+                "Validate composer.json and lockfile consistency",
+                "composer",
+                &["validate"],
+                StackKind::Laravel,
+                Some(root.to_owned()),
+                false,
+            ));
+        }
     } else if has_php_files {
         stacks.push(StackKind::PhpBuiltin);
         let docroot = if root.join("public").is_dir() {
@@ -987,6 +1223,57 @@ fn detect_php(
             CommandSource::RepoDetected,
             "Detected PHP entry point or composer.json",
         ));
+        if root.join("composer.json").is_file() {
+            actions.push(repo_action(
+                "Composer Validate",
+                "Validate composer.json and lockfile consistency",
+                "composer",
+                &["validate"],
+                StackKind::PhpBuiltin,
+                Some(root.to_owned()),
+                false,
+            ));
+        }
+        if composer_raw.contains("phpunit/phpunit") {
+            actions.push(repo_action(
+                "PHPUnit Test",
+                "Run PHPUnit test suite",
+                "./vendor/bin/phpunit",
+                &[],
+                StackKind::PhpBuiltin,
+                Some(root.to_owned()),
+                false,
+            ));
+        }
+        if composer_raw.contains("phpstan/phpstan") {
+            actions.push(repo_action(
+                "PHPStan",
+                "Run PHPStan static analysis",
+                "./vendor/bin/phpstan",
+                &["analyse"],
+                StackKind::PhpBuiltin,
+                Some(root.to_owned()),
+                false,
+            ));
+        }
+        let lint_target = if root.join("public/index.php").is_file() {
+            Some("public/index.php")
+        } else if root.join("index.php").is_file() {
+            Some("index.php")
+        } else {
+            None
+        };
+        if let Some(entry) = lint_target {
+            actions.push(repo_action(
+                "PHP Syntax Check",
+                "Check entry point PHP syntax",
+                "php",
+                &["-l", entry],
+                StackKind::PhpBuiltin,
+                Some(root.to_owned()),
+                false,
+            ));
+        }
     }
 }
 
@@ -1006,6 +1293,7 @@ fn detect_rust(
     stacks.push(StackKind::RustCargo);
 
     let has_bin = root.join("src/main.rs").is_file() || parsed.contains_key("bin");
+    let rust_port = crate::stack_workbench::detect_rust_port(root);
     if has_bin {
         services.push(unapproved_service(
             project_id,
@@ -1015,7 +1303,7 @@ fn detect_rust(
             vec!["run".into()],
             false,
             root.to_owned(),
-            None,
+            rust_port,
             CommandSource::RepoDetected,
             "Detected Rust binary crate in Cargo.toml",
         ));
@@ -1027,7 +1315,7 @@ fn detect_rust(
             vec!["watch".into(), "-x".into(), "run".into()],
             false,
             root.to_owned(),
-            None,
+            rust_port,
             CommandSource::RepoDetected,
             "Detected Rust binary crate (requires cargo-watch installed)",
         ));
@@ -1072,6 +1360,15 @@ fn detect_rust(
     }
 
     actions.push(repo_action(
+        "Cargo Check",
+        "Fast type-check across all targets without linking",
+        "cargo",
+        &["check", "--all-targets"],
+        StackKind::RustCargo,
+        Some(root.to_owned()),
+        false,
+    ));
+    actions.push(repo_action(
         "Cargo Test",
         "Run workspace test suite",
         "cargo",
@@ -1085,6 +1382,33 @@ fn detect_rust(
         "Run clippy linter",
         "cargo",
         &["clippy", "--all-targets"],
+        StackKind::RustCargo,
+        Some(root.to_owned()),
+        false,
+    ));
+    actions.push(repo_action(
+        "Cargo Fmt Check",
+        "Verify rustfmt formatting without modifying files",
+        "cargo",
+        &["fmt", "--all", "--", "--check"],
+        StackKind::RustCargo,
+        Some(root.to_owned()),
+        false,
+    ));
+    actions.push(repo_action(
+        "Cargo Build Release",
+        "Build optimized release binaries",
+        "cargo",
+        &["build", "--release"],
+        StackKind::RustCargo,
+        Some(root.to_owned()),
+        false,
+    ));
+    actions.push(repo_action(
+        "Cargo Doc",
+        "Build crate documentation without dependencies",
+        "cargo",
+        &["doc", "--no-deps"],
         StackKind::RustCargo,
         Some(root.to_owned()),
         false,
@@ -1163,6 +1487,51 @@ fn detect_docker_compose(
         "Start all Docker Compose services in detached mode",
         "docker",
         &["compose", "-f", &file_name, "up", "-d"],
+        StackKind::DockerCompose,
+        Some(root.to_owned()),
+        false,
+    ));
+    actions.push(repo_action(
+        "Compose Status",
+        "Show status and ports of Docker Compose containers",
+        "docker",
+        &["compose", "-f", &file_name, "ps"],
+        StackKind::DockerCompose,
+        Some(root.to_owned()),
+        false,
+    ));
+    actions.push(repo_action(
+        "Compose Config",
+        "Validate and inspect resolved Compose configuration",
+        "docker",
+        &["compose", "-f", &file_name, "config"],
+        StackKind::DockerCompose,
+        Some(root.to_owned()),
+        false,
+    ));
+    actions.push(repo_action(
+        "Compose Build",
+        "Build or rebuild Compose service images",
+        "docker",
+        &["compose", "-f", &file_name, "build"],
+        StackKind::DockerCompose,
+        Some(root.to_owned()),
+        false,
+    ));
+    actions.push(repo_action(
+        "Compose Pull",
+        "Pull latest images for Compose services",
+        "docker",
+        &["compose", "-f", &file_name, "pull"],
+        StackKind::DockerCompose,
+        Some(root.to_owned()),
+        false,
+    ));
+    actions.push(repo_action(
+        "Compose Restart",
+        "Restart running Docker Compose services",
+        "docker",
+        &["compose", "-f", &file_name, "restart"],
         StackKind::DockerCompose,
         Some(root.to_owned()),
         false,

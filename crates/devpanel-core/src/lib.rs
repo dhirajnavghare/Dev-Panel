@@ -34,6 +34,7 @@ pub mod runtimes;
 pub mod security;
 pub mod shell_env;
 pub mod shortcuts;
+pub mod stack_workbench;
 pub mod storage;
 pub mod system;
 pub mod system_utils;

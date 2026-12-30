@@ -1067,7 +1067,7 @@ fn render_lan_modal(app: &mut DevPanelApp, ctx: &egui::Context, p: &Palette) {
                     let scan_hint = if qr.payload.starts_with("exp://") {
                         "Scan with Camera (iOS) or Expo Go (Android). Metro uses REACT_NATIVE_PACKAGER_HOSTNAME so your Mac's Wi-Fi IP is advertised cleanly."
                     } else {
-                        "Open this URL on a phone or tablet connected to the same Wi-Fi network."
+                        "Scan with your phone's Camera or open this URL on any device connected to the same Wi-Fi network. Click 'Restore Local' anytime to revert to 127.0.0.1."
                     };
                     ui.label(
                         RichText::new(scan_hint)

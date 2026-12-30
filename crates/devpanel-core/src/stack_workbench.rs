@@ -1,0 +1,1302 @@
+//! Unified read-only workbench metadata inspection and live dev URL extraction
+//! across every language and framework supported by DevPanel.
+
+use crate::models::{LogEntry, ServiceConfig, StackKind};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::Path;
+use std::sync::LazyLock;
+
+/// Visual emphasis tone for a stack workbench badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BadgeTone {
+    Accent,
+    Info,
+    Ok,
+    Warn,
+    Muted,
+}
+
+/// Compact badge shown on a project's stack workbench card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkbenchBadge {
+    pub label: String,
+    pub tone: BadgeTone,
+}
+
+impl WorkbenchBadge {
+    fn new(label: impl Into<String>, tone: BadgeTone) -> Self {
+        Self {
+            label: label.into(),
+            tone,
+        }
+    }
+}
+
+/// Framework-specific metadata and recommended setup for a project stack card.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StackWorkbenchInfo {
+    pub id: String,
+    pub primary_stack: StackKind,
+    pub matched_stacks: Vec<StackKind>,
+    pub title: String,
+    pub subtitle: String,
+    pub badges: Vec<WorkbenchBadge>,
+    pub default_port: Option<u16>,
+    pub health_url: Option<String>,
+    pub notes: Vec<String>,
+    pub workspace_count: usize,
+    pub is_docker_compose: bool,
+    pub recommended_action_names: Vec<String>,
+}
+
+/// Live local and network HTTP URLs extracted from running framework logs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveDevUrls {
+    pub local_url: Option<String>,
+    pub network_url: Option<String>,
+}
+
+/// Returns specificity rank so re-detection upgrades generic stacks to specific
+/// framework stacks without ever downgrading a framework classification.
+pub fn stack_specificity_rank(stack: &StackKind) -> u8 {
+    match stack {
+        StackKind::Expo
+        | StackKind::ReactNative
+        | StackKind::NextJs
+        | StackKind::Vite
+        | StackKind::Laravel
+        | StackKind::LaravelHorizon
+        | StackKind::LaravelQueue
+        | StackKind::SpringBoot
+        | StackKind::RustCargoWatch
+        | StackKind::DockerCompose => 3,
+        StackKind::JavaMaven | StackKind::JavaGradle | StackKind::RustCargo => 2,
+        StackKind::NodeNpm
+        | StackKind::NodePnpm
+        | StackKind::NodeYarn
+        | StackKind::NodeBun
+        | StackKind::PhpBuiltin => 1,
+        StackKind::Custom(_) => 0,
+    }
+}
+
+/// Returns `true` when `candidate` is strictly more specific than `current` within
+/// the same ecosystem family.
+pub fn is_stack_upgrade(current: Option<&StackKind>, candidate: &StackKind) -> bool {
+    let Some(cur) = current else {
+        return true;
+    };
+    if cur == candidate {
+        return false;
+    }
+    let same_family = matches!(
+        (cur, candidate),
+        (
+            StackKind::NodeNpm | StackKind::NodePnpm | StackKind::NodeYarn | StackKind::NodeBun,
+            StackKind::Expo | StackKind::ReactNative | StackKind::NextJs | StackKind::Vite
+        ) | (
+            StackKind::JavaMaven | StackKind::JavaGradle,
+            StackKind::SpringBoot
+        ) | (
+            StackKind::PhpBuiltin,
+            StackKind::Laravel | StackKind::LaravelQueue | StackKind::LaravelHorizon
+        )
+    );
+    same_family && stack_specificity_rank(candidate) > stack_specificity_rank(cur)
+}
+
+/// Extracts the most recent local and LAN HTTP URLs printed by Next.js, Vite,
+/// Laravel, PHP built-in, Spring Boot, Rust web frameworks, or generic servers.
+pub fn extract_live_urls(entries: &[LogEntry]) -> LiveDevUrls {
+    static RE_URL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[\:\:1?\]|\d{1,3}(?:\.\d{1,3}){3}):\d{2,5}[^\s\x1b'\x22<>\]\)]*")
+            .expect("valid")
+    });
+    static RE_JVM_PORT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)(?:Tomcat|Netty|Undertow|Jetty)\s+started\s+on\s+port(?:\(s\))?\s*:?\s*(\d{2,5})",
+        )
+        .expect("valid")
+    });
+    static RE_BARE_LISTEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)listening\s+on\s+(?:http://)?(127\.0\.0\.1|0\.0\.0\.0|localhost|\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})")
+            .expect("valid")
+    });
+
+    let mut out = LiveDevUrls::default();
+    for entry in entries.iter().rev() {
+        let line = entry.plain.as_str();
+        let lower = line.to_lowercase();
+
+        for m in RE_URL.find_iter(line) {
+            let clean = m
+                .as_str()
+                .trim_end_matches(['.', ',', ';', ')', ']', '}', '/']);
+            let is_loopback = clean.contains("localhost")
+                || clean.contains("127.0.0.1")
+                || clean.contains("[::1]")
+                || clean.contains("[::]");
+            let is_any = clean.contains("0.0.0.0");
+            if is_any {
+                if out.local_url.is_none() {
+                    out.local_url = Some(clean.replace("0.0.0.0", "127.0.0.1"));
+                }
+            } else if lower.contains("network:") || !is_loopback {
+                if out.network_url.is_none() && !is_loopback {
+                    out.network_url = Some(clean.to_string());
+                }
+            } else if out.local_url.is_none() {
+                out.local_url = Some(clean.to_string());
+            }
+        }
+
+        if out.local_url.is_none()
+            && let Some(c) = RE_JVM_PORT.captures(line)
+            && let Ok(port) = c[1].parse::<u16>()
+        {
+            out.local_url = Some(format!("http://127.0.0.1:{port}"));
+        }
+
+        if out.local_url.is_none()
+            && let Some(c) = RE_BARE_LISTEN.captures(line)
+            && let Ok(port) = c[2].parse::<u16>()
+        {
+            let host = &c[1];
+            if host == "0.0.0.0" || host == "127.0.0.1" || host == "localhost" {
+                out.local_url = Some(format!(
+                    "http://{}:{port}",
+                    if host == "0.0.0.0" { "127.0.0.1" } else { host }
+                ));
+            } else if out.network_url.is_none() {
+                out.network_url = Some(format!("http://{host}:{port}"));
+            }
+        }
+
+        if out.local_url.is_some() && out.network_url.is_some() {
+            break;
+        }
+    }
+    out
+}
+
+/// Inspects a project directory read-only and returns dedicated workbench cards for
+/// every non-Expo/RN language and framework detected in the repository.
+///
+/// Expo & React Native are intentionally rendered by the specialized mobile card.
+pub fn inspect_project_workbenches(
+    root: &Path,
+    registered_stacks: &[StackKind],
+    services: &[ServiceConfig],
+) -> Vec<StackWorkbenchInfo> {
+    let mut cards = Vec::new();
+
+    if let Some(wb) = inspect_node_web_workbench(root, services) {
+        cards.push(wb);
+    }
+    if let Some(wb) = inspect_php_workbench(root, services) {
+        cards.push(wb);
+    }
+    if let Some(wb) = inspect_java_workbench(root, services) {
+        cards.push(wb);
+    }
+    if let Some(wb) = inspect_rust_workbench(root, services) {
+        cards.push(wb);
+    }
+    if let Some(wb) = inspect_docker_compose_workbench(root, services) {
+        cards.push(wb);
+    }
+
+    // Fallback card for custom detector projects that define a port or service.
+    if cards.is_empty()
+        && crate::expo::inspect_expo_project(root).is_none()
+        && let Some(custom_stack) = registered_stacks
+            .iter()
+            .find(|s| matches!(s, StackKind::Custom(_)))
+    {
+        let port = services.iter().find_map(|s| s.port);
+        let mut badges = vec![WorkbenchBadge::new(
+            custom_stack.display_name(),
+            BadgeTone::Accent,
+        )];
+        if let Some(p) = port {
+            badges.push(WorkbenchBadge::new(format!(":{p}"), BadgeTone::Info));
+        }
+        cards.push(StackWorkbenchInfo {
+            id: "custom".into(),
+            primary_stack: custom_stack.clone(),
+            matched_stacks: vec![custom_stack.clone()],
+            title: format!("{} Workbench", custom_stack.display_name()),
+            subtitle: "Custom detector stack configuration".into(),
+            badges,
+            default_port: port,
+            health_url: None,
+            notes: vec![
+                "Configure a port on the service to enable QR sharing and Open Browser.".into(),
+            ],
+            workspace_count: services.len(),
+            is_docker_compose: false,
+            recommended_action_names: Vec::new(),
+        });
+    }
+
+    cards
+}
+
+fn find_port_for_stacks(services: &[ServiceConfig], stacks: &[StackKind]) -> Option<u16> {
+    services
+        .iter()
+        .find(|s| s.stack.as_ref().is_some_and(|st| stacks.contains(st)) && s.port.is_some())
+        .and_then(|s| s.port)
+}
+
+fn inspect_node_web_workbench(
+    root: &Path,
+    services: &[ServiceConfig],
+) -> Option<StackWorkbenchInfo> {
+    let pkg_raw = fs::read_to_string(root.join("package.json")).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&pkg_raw).ok()?;
+
+    // Skip when root is exclusively an Expo / React Native mobile app.
+    if crate::expo::inspect_expo_project(root).is_some() {
+        return None;
+    }
+
+    let find_dep = |key: &str| -> Option<String> {
+        ["dependencies", "devDependencies"]
+            .iter()
+            .find_map(|sec| json.get(*sec)?.get(key)?.as_str().map(str::to_string))
+    };
+
+    let (pm_stack, pm_name) = if root.join("bun.lockb").is_file() || root.join("bun.lock").is_file()
+    {
+        (StackKind::NodeBun, "bun")
+    } else if root.join("pnpm-lock.yaml").is_file() || root.join("pnpm-workspace.yaml").is_file() {
+        (StackKind::NodePnpm, "pnpm")
+    } else if root.join("yarn.lock").is_file() {
+        (StackKind::NodeYarn, "yarn")
+    } else {
+        (StackKind::NodeNpm, "npm")
+    };
+
+    let next_ver = find_dep("next");
+    let vite_ver = find_dep("vite");
+    let has_vite_cfg = ["vite.config.ts", "vite.config.js", "vite.config.mjs"]
+        .iter()
+        .any(|f| root.join(f).is_file());
+    let react_ver = find_dep("react");
+    let vue_ver = find_dep("vue");
+    let svelte_ver = find_dep("svelte");
+    let ts_present = find_dep("typescript").is_some() || root.join("tsconfig.json").is_file();
+    let has_tailwind = find_dep("tailwindcss").is_some()
+        || ["tailwind.config.js", "tailwind.config.ts"]
+            .iter()
+            .any(|f| root.join(f).is_file());
+    let has_prisma = find_dep("prisma").is_some() || root.join("prisma/schema.prisma").is_file();
+    let has_drizzle = find_dep("drizzle-orm").is_some();
+    let has_vitest = find_dep("vitest").is_some();
+    let has_jest = find_dep("jest").is_some();
+    let has_playwright = find_dep("@playwright/test").is_some();
+
+    let is_next = next_ver.is_some();
+    let is_vite = vite_ver.is_some() || has_vite_cfg;
+    let has_app_router = is_next && (root.join("app").is_dir() || root.join("src/app").is_dir());
+    let has_pages_router =
+        is_next && (root.join("pages").is_dir() || root.join("src/pages").is_dir());
+
+    let workspace_pkgs = count_node_workspace_packages(root, &json);
+
+    let primary_stack = if is_next {
+        StackKind::NextJs
+    } else if is_vite {
+        StackKind::Vite
+    } else {
+        pm_stack.clone()
+    };
+
+    let mut matched = vec![primary_stack.clone()];
+    if matched[0] != pm_stack {
+        matched.push(pm_stack.clone());
+    }
+
+    let (title, subtitle) = if is_next {
+        (
+            "Next.js Dev Workbench".to_string(),
+            "Local URL, LAN QR preview, routing metadata & scripts".to_string(),
+        )
+    } else if is_vite {
+        (
+            "Vite Dev Workbench".to_string(),
+            "HMR server URL, LAN QR preview, frontend tooling & scripts".to_string(),
+        )
+    } else {
+        (
+            format!("Node.js ({pm_name}) Workbench"),
+            "Package scripts, runtime tooling, local URL & QR sharing".to_string(),
+        )
+    };
+
+    let mut badges = Vec::new();
+    if let Some(ref v) = next_ver {
+        badges.push(WorkbenchBadge::new(format!("Next {v}"), BadgeTone::Accent));
+    }
+    if let Some(ref v) = vite_ver {
+        badges.push(WorkbenchBadge::new(format!("Vite {v}"), BadgeTone::Accent));
+    } else if has_vite_cfg {
+        badges.push(WorkbenchBadge::new("Vite", BadgeTone::Accent));
+    }
+    if let Some(ref v) = react_ver {
+        badges.push(WorkbenchBadge::new(format!("React {v}"), BadgeTone::Info));
+    } else if let Some(ref v) = vue_ver {
+        badges.push(WorkbenchBadge::new(format!("Vue {v}"), BadgeTone::Info));
+    } else if let Some(ref v) = svelte_ver {
+        badges.push(WorkbenchBadge::new(format!("Svelte {v}"), BadgeTone::Info));
+    }
+    if has_app_router {
+        badges.push(WorkbenchBadge::new("App Router", BadgeTone::Muted));
+    } else if has_pages_router {
+        badges.push(WorkbenchBadge::new("Pages Router", BadgeTone::Muted));
+    }
+    badges.push(WorkbenchBadge::new(pm_name, BadgeTone::Muted));
+    if ts_present {
+        badges.push(WorkbenchBadge::new("TypeScript", BadgeTone::Info));
+    }
+    if has_tailwind {
+        badges.push(WorkbenchBadge::new("Tailwind", BadgeTone::Muted));
+    }
+    if has_prisma {
+        badges.push(WorkbenchBadge::new("Prisma", BadgeTone::Muted));
+    }
+    if has_drizzle {
+        badges.push(WorkbenchBadge::new("Drizzle", BadgeTone::Muted));
+    }
+    if has_vitest {
+        badges.push(WorkbenchBadge::new("Vitest", BadgeTone::Muted));
+    } else if has_jest {
+        badges.push(WorkbenchBadge::new("Jest", BadgeTone::Muted));
+    }
+    if has_playwright {
+        badges.push(WorkbenchBadge::new("Playwright", BadgeTone::Muted));
+    }
+    if workspace_pkgs > 1 {
+        badges.push(WorkbenchBadge::new(
+            format!("Monorepo ({workspace_pkgs} pkgs)"),
+            BadgeTone::Info,
+        ));
+    }
+
+    let default_port = find_port_for_stacks(
+        services,
+        &[
+            StackKind::NextJs,
+            StackKind::Vite,
+            StackKind::NodeNpm,
+            StackKind::NodePnpm,
+            StackKind::NodeYarn,
+            StackKind::NodeBun,
+        ],
+    )
+    .or(if is_next {
+        Some(3000)
+    } else if is_vite {
+        Some(5173)
+    } else {
+        None
+    });
+
+    if let Some(p) = default_port {
+        badges.push(WorkbenchBadge::new(format!(":{p}"), BadgeTone::Info));
+    }
+
+    let mut recommended = Vec::new();
+    if let Some(scripts) = json.get("scripts").and_then(|s| s.as_object()) {
+        for (k, label) in [
+            ("typecheck", "Typecheck"),
+            ("type-check", "Typecheck"),
+            ("preview", "Preview Build"),
+            ("format", "Format"),
+            ("fmt", "Format"),
+            ("format:check", "Format Check"),
+            ("lint:strict", "Strict Lint"),
+            ("test:e2e", "E2E Tests"),
+            ("e2e", "E2E Tests"),
+            ("db:generate", "DB Generate"),
+            ("prisma:generate", "DB Generate"),
+        ] {
+            if scripts.contains_key(k) && !recommended.contains(&label.to_string()) {
+                recommended.push(label.to_string());
+            }
+        }
+    }
+    if ts_present && !recommended.contains(&"Typecheck".to_string()) {
+        recommended.push("Typecheck".to_string());
+    }
+    if has_prisma && root.join("prisma/schema.prisma").is_file() {
+        recommended.push("Prisma Validate".to_string());
+    }
+    if is_next {
+        recommended.push("Next Typegen".to_string());
+    }
+
+    let mut notes = Vec::new();
+    if is_next {
+        notes.push(
+            "Use 'Expose LAN QR' to bind Next.js with `-H 0.0.0.0` for phone testing.".into(),
+        );
+    } else if is_vite {
+        notes
+            .push("Use 'Expose LAN QR' to pass `--host 0.0.0.0` to Vite for phone testing.".into());
+    }
+    if workspace_pkgs > 1 {
+        notes.push(format!(
+            "Workspace monorepo detected with {workspace_pkgs} package(s)."
+        ));
+    }
+
+    Some(StackWorkbenchInfo {
+        id: "node-web".into(),
+        primary_stack,
+        matched_stacks: matched,
+        title,
+        subtitle,
+        badges,
+        default_port,
+        health_url: None,
+        notes,
+        workspace_count: workspace_pkgs,
+        is_docker_compose: false,
+        recommended_action_names: recommended,
+    })
+}
+
+fn count_node_workspace_packages(root: &Path, pkg_json: &serde_json::Value) -> usize {
+    let mut patterns = Vec::new();
+    if let Ok(raw) = fs::read_to_string(root.join("pnpm-workspace.yaml"))
+        && let Ok(yaml) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&raw)
+        && let Some(seq) = yaml.get("packages").and_then(|v| v.as_sequence())
+    {
+        for item in seq {
+            if let Some(s) = item.as_str() {
+                patterns.push(s.to_string());
+            }
+        }
+    }
+    if patterns.is_empty() {
+        if let Some(arr) = pkg_json.get("workspaces").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    patterns.push(s.to_string());
+                }
+            }
+        } else if let Some(arr) = pkg_json
+            .get("workspaces")
+            .and_then(|w| w.get("packages"))
+            .and_then(|v| v.as_array())
+        {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    patterns.push(s.to_string());
+                }
+            }
+        }
+    }
+    if patterns.is_empty() {
+        return 1;
+    }
+    let mut count = 0usize;
+    for pat in patterns {
+        if pat.starts_with('!') || pat.contains("..") {
+            continue;
+        }
+        let cleaned = pat.trim_end_matches("/*").trim_end_matches("/**");
+        let base = root.join(cleaned);
+        if !base.is_dir() {
+            continue;
+        }
+        if pat.ends_with('*') {
+            if let Ok(entries) = fs::read_dir(&base) {
+                for e in entries.flatten() {
+                    if e.path().join("package.json").is_file() {
+                        count += 1;
+                    }
+                }
+            }
+        } else if base.join("package.json").is_file() {
+            count += 1;
+        }
+    }
+    count.max(1)
+}
+
+fn inspect_php_workbench(root: &Path, services: &[ServiceConfig]) -> Option<StackWorkbenchInfo> {
+    let is_laravel = root.join("artisan").is_file();
+    let composer_raw = fs::read_to_string(root.join("composer.json")).ok();
+    let has_php_entry = root.join("index.php").is_file() || root.join("public/index.php").is_file();
+    if !is_laravel && composer_raw.is_none() && !has_php_entry {
+        return None;
+    }
+
+    let composer_json = composer_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+    let find_req = |key: &str| -> Option<String> {
+        let j = composer_json.as_ref()?;
+        ["require", "require-dev"]
+            .iter()
+            .find_map(|sec| j.get(*sec)?.get(key)?.as_str().map(str::to_string))
+    };
+
+    let php_ver = find_req("php");
+    let laravel_ver = find_req("laravel/framework");
+    let has_horizon = find_req("laravel/horizon").is_some();
+    let has_pest = find_req("pestphp/pest").is_some();
+    let has_phpunit = find_req("phpunit/phpunit").is_some();
+    let has_pint = find_req("laravel/pint").is_some();
+    let has_phpstan = find_req("phpstan/phpstan").is_some();
+    let has_sail = find_req("laravel/sail").is_some();
+    let has_vite = ["vite.config.js", "vite.config.ts"]
+        .iter()
+        .any(|f| root.join(f).is_file());
+
+    let primary_stack = if is_laravel {
+        StackKind::Laravel
+    } else {
+        StackKind::PhpBuiltin
+    };
+    let mut matched = vec![primary_stack.clone()];
+    if is_laravel {
+        if has_horizon {
+            matched.push(StackKind::LaravelHorizon);
+        } else {
+            matched.push(StackKind::LaravelQueue);
+        }
+    }
+
+    let mut badges = Vec::new();
+    if let Some(ref lv) = laravel_ver {
+        badges.push(WorkbenchBadge::new(
+            format!("Laravel {lv}"),
+            BadgeTone::Accent,
+        ));
+    } else if is_laravel {
+        badges.push(WorkbenchBadge::new("Laravel", BadgeTone::Accent));
+    }
+    if let Some(ref pv) = php_ver {
+        badges.push(WorkbenchBadge::new(format!("PHP {pv}"), BadgeTone::Info));
+    }
+    if has_horizon {
+        badges.push(WorkbenchBadge::new("Horizon", BadgeTone::Info));
+    } else if is_laravel {
+        badges.push(WorkbenchBadge::new("Queue Worker", BadgeTone::Muted));
+    }
+    if has_vite {
+        badges.push(WorkbenchBadge::new("Vite", BadgeTone::Muted));
+    }
+    if has_pest {
+        badges.push(WorkbenchBadge::new("Pest", BadgeTone::Muted));
+    } else if has_phpunit {
+        badges.push(WorkbenchBadge::new("PHPUnit", BadgeTone::Muted));
+    }
+    if has_pint {
+        badges.push(WorkbenchBadge::new("Pint", BadgeTone::Muted));
+    }
+    if has_phpstan {
+        badges.push(WorkbenchBadge::new("PHPStan", BadgeTone::Muted));
+    }
+    if has_sail {
+        badges.push(WorkbenchBadge::new("Sail", BadgeTone::Muted));
+    }
+
+    let default_port = find_port_for_stacks(services, &[StackKind::Laravel, StackKind::PhpBuiltin])
+        .or(Some(if is_laravel { 8000 } else { 8080 }));
+    if let Some(p) = default_port {
+        badges.push(WorkbenchBadge::new(format!(":{p}"), BadgeTone::Info));
+    }
+
+    let health_url = if is_laravel {
+        let has_up_route = fs::read_to_string(root.join("bootstrap/app.php"))
+            .is_ok_and(|t| t.contains("health: '/up'") || t.contains("health: \"/up\""));
+        if has_up_route {
+            default_port.map(|p| format!("http://127.0.0.1:{p}/up"))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut recommended = Vec::new();
+    let mut notes = Vec::new();
+    if is_laravel {
+        recommended.extend([
+            "Migrate Status".into(),
+            "Route List".into(),
+            "App About".into(),
+            "Artisan Test".into(),
+            "Config Clear".into(),
+            "Cache Clear".into(),
+        ]);
+        if has_pint {
+            recommended.push("Pint Check".into());
+        }
+        if composer_json.is_some() {
+            recommended.push("Composer Validate".into());
+        }
+        notes.push("Use 'Expose LAN QR' to pass `--host=0.0.0.0` to `php artisan serve`.".into());
+        if health_url.is_some() {
+            notes.push("Laravel `/up` health endpoint detected in bootstrap/app.php.".into());
+        }
+    } else {
+        if composer_json.is_some() {
+            recommended.push("Composer Validate".into());
+        }
+        if has_phpunit {
+            recommended.push("PHPUnit Test".into());
+        }
+        if has_phpstan {
+            recommended.push("PHPStan".into());
+        }
+        if has_php_entry {
+            recommended.push("PHP Syntax Check".into());
+        }
+        notes.push("Built-in PHP server binds to 127.0.0.1 by default for safety.".into());
+    }
+
+    Some(StackWorkbenchInfo {
+        id: "php".into(),
+        primary_stack,
+        matched_stacks: matched,
+        title: if is_laravel {
+            "Laravel Artisan Workbench".into()
+        } else {
+            "PHP Dev Workbench".into()
+        },
+        subtitle: if is_laravel {
+            "Serve URL, LAN QR, queue/Horizon status, Artisan actions & health".into()
+        } else {
+            "Built-in PHP server URL, LAN QR, Composer & checks".into()
+        },
+        badges,
+        default_port,
+        health_url,
+        notes,
+        workspace_count: 1,
+        is_docker_compose: false,
+        recommended_action_names: recommended,
+    })
+}
+
+fn inspect_java_workbench(root: &Path, services: &[ServiceConfig]) -> Option<StackWorkbenchInfo> {
+    let pom_raw = fs::read_to_string(root.join("pom.xml")).ok();
+    let gradle_raw = fs::read_to_string(root.join("build.gradle"))
+        .or_else(|_| fs::read_to_string(root.join("build.gradle.kts")))
+        .ok();
+    let settings_raw = fs::read_to_string(root.join("settings.gradle"))
+        .or_else(|_| fs::read_to_string(root.join("settings.gradle.kts")))
+        .ok();
+
+    if pom_raw.is_none() && gradle_raw.is_none() && settings_raw.is_none() {
+        return None;
+    }
+
+    let is_maven = pom_raw.is_some();
+    let combined = format!(
+        "{}\n{}\n{}",
+        pom_raw.as_deref().unwrap_or(""),
+        gradle_raw.as_deref().unwrap_or(""),
+        settings_raw.as_deref().unwrap_or("")
+    );
+
+    let is_spring =
+        combined.contains("spring-boot") || combined.contains("org.springframework.boot");
+    let has_actuator = combined.contains("spring-boot-starter-actuator");
+    let has_jpa = combined.contains("spring-boot-starter-data-jpa");
+    let has_security = combined.contains("spring-boot-starter-security");
+    let has_web = combined.contains("spring-boot-starter-web");
+    let has_wrapper = if is_maven {
+        root.join("mvnw").is_file()
+    } else {
+        root.join("gradlew").is_file()
+    };
+
+    static RE_JAVA_VER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:<java\.version>\s*([0-9.]+)\s*</java\.version>|sourceCompatibility\s*=\s*['\x22]?([0-9.]+)|JavaLanguageVersion\.of\(([0-9]+)\))")
+            .expect("valid")
+    });
+    static RE_MVN_MOD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)<module>\s*([^<]+?)\s*</module>").expect("valid"));
+    static RE_GRADLE_INC: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"include\s*\(?["']([^"']+)["']"#).expect("valid"));
+
+    let java_ver = RE_JAVA_VER
+        .captures(&combined)
+        .and_then(|c| c.get(1).or(c.get(2)).or(c.get(3)))
+        .map(|m| m.as_str().to_string());
+
+    let module_count = if is_maven {
+        RE_MVN_MOD
+            .captures_iter(pom_raw.as_deref().unwrap_or(""))
+            .count()
+    } else {
+        RE_GRADLE_INC
+            .captures_iter(settings_raw.as_deref().unwrap_or(""))
+            .count()
+    };
+
+    let build_stack = if is_maven {
+        StackKind::JavaMaven
+    } else {
+        StackKind::JavaGradle
+    };
+    let primary_stack = if is_spring {
+        StackKind::SpringBoot
+    } else {
+        build_stack.clone()
+    };
+    let mut matched = vec![primary_stack.clone()];
+    if matched[0] != build_stack {
+        matched.push(build_stack);
+    }
+
+    let mut badges = Vec::new();
+    if is_spring {
+        badges.push(WorkbenchBadge::new("Spring Boot", BadgeTone::Accent));
+    }
+    badges.push(WorkbenchBadge::new(
+        if is_maven { "Maven" } else { "Gradle" },
+        BadgeTone::Info,
+    ));
+    if let Some(ref jv) = java_ver {
+        badges.push(WorkbenchBadge::new(format!("Java {jv}"), BadgeTone::Info));
+    }
+    if has_wrapper {
+        badges.push(WorkbenchBadge::new(
+            if is_maven { "./mvnw" } else { "./gradlew" },
+            BadgeTone::Muted,
+        ));
+    }
+    if module_count > 0 {
+        badges.push(WorkbenchBadge::new(
+            format!("Multi-module ({module_count})"),
+            BadgeTone::Info,
+        ));
+    }
+    if has_actuator {
+        badges.push(WorkbenchBadge::new("Actuator", BadgeTone::Ok));
+    }
+    if has_web {
+        badges.push(WorkbenchBadge::new("Web", BadgeTone::Muted));
+    }
+    if has_jpa {
+        badges.push(WorkbenchBadge::new("JPA", BadgeTone::Muted));
+    }
+    if has_security {
+        badges.push(WorkbenchBadge::new("Security", BadgeTone::Muted));
+    }
+
+    let default_port = find_port_for_stacks(
+        services,
+        &[
+            StackKind::SpringBoot,
+            StackKind::JavaMaven,
+            StackKind::JavaGradle,
+        ],
+    )
+    .or(if is_spring { Some(8080) } else { None });
+    if let Some(p) = default_port {
+        badges.push(WorkbenchBadge::new(format!(":{p}"), BadgeTone::Info));
+    }
+
+    let health_url = if has_actuator {
+        default_port.map(|p| format!("http://127.0.0.1:{p}/actuator/health"))
+    } else {
+        None
+    };
+
+    let recommended = if is_maven {
+        vec![
+            "Maven Clean Compile".into(),
+            "Maven Verify".into(),
+            "Dependency Tree".into(),
+        ]
+    } else {
+        vec![
+            "Gradle Build".into(),
+            "Gradle Check".into(),
+            "Gradle Dependencies".into(),
+            "Gradle Clean Build".into(),
+        ]
+    };
+
+    let mut notes = Vec::new();
+    if has_actuator {
+        notes.push(
+            "Spring Boot Actuator detected — click Health Check to inspect readiness.".into(),
+        );
+    }
+    if is_spring {
+        notes.push("Use 'Expose LAN QR' to pass `--server.address=0.0.0.0` cleanly.".into());
+    }
+
+    Some(StackWorkbenchInfo {
+        id: "java".into(),
+        primary_stack,
+        matched_stacks: matched,
+        title: if is_spring {
+            "Spring Boot Workbench".into()
+        } else if is_maven {
+            "Java (Maven) Workbench".into()
+        } else {
+            "Java (Gradle) Workbench".into()
+        },
+        subtitle: "JVM build metadata, live server URL, Actuator health & build tasks".into(),
+        badges,
+        default_port,
+        health_url,
+        notes,
+        workspace_count: module_count.max(1),
+        is_docker_compose: false,
+        recommended_action_names: recommended,
+    })
+}
+
+fn inspect_rust_workbench(root: &Path, services: &[ServiceConfig]) -> Option<StackWorkbenchInfo> {
+    let raw = fs::read_to_string(root.join("Cargo.toml")).ok()?;
+    let parsed: toml::Table = raw.parse().unwrap_or_default();
+
+    let edition = parsed
+        .get("package")
+        .and_then(|p| p.get("edition"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let member_count = parsed
+        .get("workspace")
+        .and_then(|w| w.get("members"))
+        .and_then(|m| m.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+
+    let mut badges = vec![WorkbenchBadge::new("Rust Cargo", BadgeTone::Accent)];
+    if let Some(ref ed) = edition {
+        badges.push(WorkbenchBadge::new(
+            format!("edition {ed}"),
+            BadgeTone::Info,
+        ));
+    }
+    if member_count > 0 {
+        badges.push(WorkbenchBadge::new(
+            format!("Workspace ({member_count} crates)"),
+            BadgeTone::Info,
+        ));
+    }
+    if root.join("Cargo.lock").is_file() {
+        badges.push(WorkbenchBadge::new("Cargo.lock", BadgeTone::Muted));
+    }
+    let dep_haystack = raw.to_lowercase();
+    for (needle, label, tone) in [
+        ("axum", "axum", BadgeTone::Ok),
+        ("actix-web", "actix-web", BadgeTone::Ok),
+        ("rocket", "Rocket", BadgeTone::Ok),
+        ("warp", "warp", BadgeTone::Ok),
+        ("tokio", "tokio", BadgeTone::Muted),
+        ("eframe", "eframe/egui", BadgeTone::Info),
+        ("tauri", "Tauri", BadgeTone::Info),
+    ] {
+        if dep_haystack.contains(needle) {
+            badges.push(WorkbenchBadge::new(label, tone));
+        }
+    }
+
+    let default_port =
+        find_port_for_stacks(services, &[StackKind::RustCargo, StackKind::RustCargoWatch])
+            .or_else(|| detect_rust_port(root));
+    if let Some(p) = default_port {
+        badges.push(WorkbenchBadge::new(format!(":{p}"), BadgeTone::Info));
+    }
+
+    let has_watch = services
+        .iter()
+        .any(|s| matches!(s.stack, Some(StackKind::RustCargoWatch)));
+    let mut matched = vec![StackKind::RustCargo];
+    if has_watch {
+        matched.push(StackKind::RustCargoWatch);
+    }
+
+    Some(StackWorkbenchInfo {
+        id: "rust".into(),
+        primary_stack: StackKind::RustCargo,
+        matched_stacks: matched,
+        title: "Rust Cargo Workbench".into(),
+        subtitle: "Crate metadata, live listener URL, checks, Clippy, docs & release builds".into(),
+        badges,
+        default_port,
+        health_url: None,
+        notes: vec![if default_port.is_some() {
+            "HTTP port detected — live logs update the URL and QR code automatically.".into()
+        } else {
+            "Set a port on your Cargo service to enable Open Browser & LAN QR sharing.".into()
+        }],
+        workspace_count: member_count.max(1),
+        is_docker_compose: false,
+        recommended_action_names: vec![
+            "Cargo Check".into(),
+            "Cargo Fmt Check".into(),
+            "Cargo Build Release".into(),
+            "Cargo Doc".into(),
+        ],
+    })
+}
+
+/// Best-effort read-only port lookup for Rust web servers (`Rocket.toml`, `src/main.rs`).
+pub fn detect_rust_port(root: &Path) -> Option<u16> {
+    static RE_ROCKET: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^\s*port\s*=\s*(\d{2,5})").expect("valid"));
+    static RE_BIND: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:127\.0\.0\.1|0\.0\.0\.0|localhost):(\d{2,5})").expect("valid")
+    });
+    if let Ok(rocket) = fs::read_to_string(root.join("Rocket.toml"))
+        && let Some(c) = RE_ROCKET.captures(&rocket)
+        && let Ok(p) = c[1].parse::<u16>()
+    {
+        return Some(p);
+    }
+    if let Ok(main_rs) = fs::read_to_string(root.join("src/main.rs"))
+        && let Some(c) = RE_BIND.captures(&main_rs)
+        && let Ok(p) = c[1].parse::<u16>()
+        && (1024..=65535).contains(&p)
+    {
+        return Some(p);
+    }
+    None
+}
+
+fn inspect_docker_compose_workbench(
+    root: &Path,
+    services: &[ServiceConfig],
+) -> Option<StackWorkbenchInfo> {
+    let compose_file = [
+        "compose.yml",
+        "compose.yaml",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+    ]
+    .iter()
+    .map(|n| root.join(n))
+    .find(|p| p.is_file())?;
+    let file_name = compose_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("compose.yml")
+        .to_string();
+
+    let raw = fs::read_to_string(&compose_file).unwrap_or_default();
+    let yaml: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&raw).unwrap_or(serde_yaml_ng::Value::Null);
+    let svc_count = yaml
+        .get("services")
+        .and_then(|v| v.as_mapping())
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    let exposed_ports: Vec<u16> = services
+        .iter()
+        .filter(|s| matches!(s.stack, Some(StackKind::DockerCompose)))
+        .filter_map(|s| s.port)
+        .collect();
+    let default_port = exposed_ports.first().copied();
+
+    let svc_label = if svc_count == 1 {
+        "1 service".to_string()
+    } else {
+        format!("{svc_count} services")
+    };
+    let mut badges = vec![
+        WorkbenchBadge::new("Docker Compose v2", BadgeTone::Accent),
+        WorkbenchBadge::new(file_name.clone(), BadgeTone::Muted),
+        WorkbenchBadge::new(svc_label, BadgeTone::Info),
+    ];
+    for p in exposed_ports.iter().take(4) {
+        badges.push(WorkbenchBadge::new(format!(":{p}"), BadgeTone::Info));
+    }
+
+    Some(StackWorkbenchInfo {
+        id: "docker-compose".into(),
+        primary_stack: StackKind::DockerCompose,
+        matched_stacks: vec![StackKind::DockerCompose],
+        title: "Docker Compose Workbench".into(),
+        subtitle: "Multi-container services, exposed ports & Docker daemon status".into(),
+        badges,
+        default_port,
+        health_url: None,
+        notes: vec![
+            "Works with Docker Desktop, OrbStack, or Colima. Start your daemon before launching containers.".into(),
+        ],
+        workspace_count: svc_count.max(1),
+        is_docker_compose: true,
+        recommended_action_names: vec![
+            "Compose Status".into(),
+            "Compose Config".into(),
+            "Compose Build".into(),
+            "Compose Pull".into(),
+            "Compose Restart".into(),
+        ],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{LogStream, StyledSpan};
+    use chrono::Utc;
+
+    fn log(plain: &str) -> LogEntry {
+        LogEntry {
+            seq: 1,
+            service_id: "s".into(),
+            service_name: "dev".into(),
+            timestamp: Utc::now(),
+            stream: LogStream::Stdout,
+            spans: vec![StyledSpan {
+                text: plain.into(),
+                ..Default::default()
+            }],
+            plain: plain.into(),
+        }
+    }
+
+    #[test]
+    fn inspects_nextjs_laravel_spring_rust_and_compose_workbenches() {
+        let next = tempfile::tempdir().unwrap();
+        fs::write(
+            next.path().join("package.json"),
+            r#"{"name":"web","dependencies":{"next":"15.2.0","react":"19.0.0"},"devDependencies":{"typescript":"5.8.0","tailwindcss":"4.0.0","vitest":"3.0.0"},"scripts":{"dev":"next dev","typecheck":"tsc --noEmit"}}"#,
+        )
+        .unwrap();
+        fs::create_dir(next.path().join("app")).unwrap();
+        let wbs = inspect_project_workbenches(next.path(), &[StackKind::NextJs], &[]);
+        assert_eq!(wbs[0].primary_stack, StackKind::NextJs);
+        assert_eq!(wbs[0].default_port, Some(3000));
+        assert!(wbs[0].badges.iter().any(|b| b.label == "App Router"));
+
+        let lar = tempfile::tempdir().unwrap();
+        fs::write(lar.path().join("artisan"), "<?php").unwrap();
+        fs::write(
+            lar.path().join("composer.json"),
+            r#"{"require":{"php":"^8.3","laravel/framework":"^11.0","laravel/horizon":"^5.0"},"require-dev":{"laravel/pint":"^1.0","pestphp/pest":"^3.0"}}"#,
+        )
+        .unwrap();
+        fs::create_dir(lar.path().join("bootstrap")).unwrap();
+        fs::write(
+            lar.path().join("bootstrap/app.php"),
+            "->withRouting(health: '/up')",
+        )
+        .unwrap();
+        let wbs = inspect_project_workbenches(lar.path(), &[StackKind::Laravel], &[]);
+        assert_eq!(wbs[0].primary_stack, StackKind::Laravel);
+        assert_eq!(
+            wbs[0].health_url.as_deref(),
+            Some("http://127.0.0.1:8000/up")
+        );
+        assert!(wbs[0].badges.iter().any(|b| b.label == "Horizon"));
+
+        let spring = tempfile::tempdir().unwrap();
+        fs::write(
+            spring.path().join("pom.xml"),
+            "<project><properties><java.version>21</java.version></properties><dependencies><dependency>spring-boot-starter-web</dependency><dependency>spring-boot-starter-actuator</dependency></dependencies></project>",
+        )
+        .unwrap();
+        let wbs = inspect_project_workbenches(spring.path(), &[StackKind::SpringBoot], &[]);
+        assert_eq!(wbs[0].primary_stack, StackKind::SpringBoot);
+        assert_eq!(
+            wbs[0].health_url.as_deref(),
+            Some("http://127.0.0.1:8080/actuator/health")
+        );
+
+        let rs = tempfile::tempdir().unwrap();
+        fs::write(
+            rs.path().join("Cargo.toml"),
+            "[package]\nname=\"api\"\nedition=\"2024\"\n[dependencies]\naxum=\"0.8\"\ntokio=\"1\"\n",
+        )
+        .unwrap();
+        fs::create_dir(rs.path().join("src")).unwrap();
+        fs::write(
+            rs.path().join("src/main.rs"),
+            "fn main() { let _ = \"127.0.0.1:3030\"; }",
+        )
+        .unwrap();
+        let wbs = inspect_project_workbenches(rs.path(), &[StackKind::RustCargo], &[]);
+        assert_eq!(wbs[0].primary_stack, StackKind::RustCargo);
+        assert_eq!(wbs[0].default_port, Some(3030));
+        assert!(wbs[0].badges.iter().any(|b| b.label == "axum"));
+
+        let dc = tempfile::tempdir().unwrap();
+        fs::write(
+            dc.path().join("compose.yaml"),
+            "services:\n  api:\n    image: nginx\n    ports:\n      - '8088:80'\n",
+        )
+        .unwrap();
+        let wbs = inspect_project_workbenches(dc.path(), &[StackKind::DockerCompose], &[]);
+        assert!(wbs[0].is_docker_compose);
+        assert!(wbs[0].badges.iter().any(|b| b.label == "1 service"));
+    }
+
+    #[test]
+    fn extracts_live_urls_across_all_supported_frameworks() {
+        let vite = extract_live_urls(&[
+            log("  ➜  Local:   http://localhost:5173/"),
+            log("  ➜  Network: http://192.168.1.25:5173/"),
+        ]);
+        assert_eq!(vite.local_url.as_deref(), Some("http://localhost:5173"));
+        assert_eq!(
+            vite.network_url.as_deref(),
+            Some("http://192.168.1.25:5173")
+        );
+
+        let laravel =
+            extract_live_urls(&[log("   INFO  Server running on [http://127.0.0.1:8000].")]);
+        assert_eq!(laravel.local_url.as_deref(), Some("http://127.0.0.1:8000"));
+
+        let spring = extract_live_urls(&[log(
+            "Tomcat started on port 8085 (http) with context path '/'",
+        )]);
+        assert_eq!(spring.local_url.as_deref(), Some("http://127.0.0.1:8085"));
+
+        let rust = extract_live_urls(&[log("listening on 0.0.0.0:3030")]);
+        assert_eq!(rust.local_url.as_deref(), Some("http://127.0.0.1:3030"));
+    }
+
+    #[test]
+    fn stack_upgrade_rank_upgrades_only_more_specific_same_family() {
+        assert!(is_stack_upgrade(
+            Some(&StackKind::NodeNpm),
+            &StackKind::NextJs
+        ));
+        assert!(is_stack_upgrade(
+            Some(&StackKind::NodePnpm),
+            &StackKind::Vite
+        ));
+        assert!(is_stack_upgrade(
+            Some(&StackKind::JavaMaven),
+            &StackKind::SpringBoot
+        ));
+        assert!(is_stack_upgrade(
+            Some(&StackKind::PhpBuiltin),
+            &StackKind::Laravel
+        ));
+        assert!(!is_stack_upgrade(
+            Some(&StackKind::NextJs),
+            &StackKind::NodeNpm
+        ));
+        assert!(!is_stack_upgrade(
+            Some(&StackKind::Laravel),
+            &StackKind::NextJs
+        ));
+    }
+
+    #[test]
+    fn recommended_actions_match_detect_project_output_across_all_stacks() {
+        let fixtures: Vec<(&str, Vec<(&str, &str)>)> = vec![
+            (
+                "nextjs",
+                vec![
+                    (
+                        "package.json",
+                        r#"{"name":"web","dependencies":{"next":"15.2.0","react":"19.0.0"},"devDependencies":{"typescript":"5.8.0","prisma":"6.0.0"},"scripts":{"dev":"next dev","typecheck":"tsc --noEmit","format":"prettier --write .","lint:strict":"eslint --max-warnings=0 ."}}"#,
+                    ),
+                    (
+                        "prisma/schema.prisma",
+                        "datasource db { provider = \"sqlite\" }",
+                    ),
+                ],
+            ),
+            (
+                "vite",
+                vec![(
+                    "package.json",
+                    r#"{"name":"spa","dependencies":{"react":"19.0.0"},"devDependencies":{"vite":"6.0.0","typescript":"5.8.0"},"scripts":{"dev":"vite","preview":"vite preview","test:e2e":"playwright test"}}"#,
+                )],
+            ),
+            (
+                "laravel",
+                vec![
+                    ("artisan", "<?php"),
+                    (
+                        "composer.json",
+                        r#"{"require":{"php":"^8.3","laravel/framework":"^11.0"},"require-dev":{"laravel/pint":"^1.0","pestphp/pest":"^3.0"}}"#,
+                    ),
+                ],
+            ),
+            (
+                "php",
+                vec![
+                    ("index.php", "<?php echo 'hi';"),
+                    (
+                        "composer.json",
+                        r#"{"require-dev":{"phpunit/phpunit":"^11.0","phpstan/phpstan":"^1.0"}}"#,
+                    ),
+                ],
+            ),
+            (
+                "maven-spring",
+                vec![(
+                    "pom.xml",
+                    "<project><dependencies><dependency>spring-boot-starter-web</dependency></dependencies></project>",
+                )],
+            ),
+            (
+                "gradle-spring",
+                vec![(
+                    "build.gradle.kts",
+                    "plugins { id(\"org.springframework.boot\") }",
+                )],
+            ),
+            (
+                "rust",
+                vec![
+                    ("Cargo.toml", "[package]\nname=\"srv\"\nedition=\"2024\"\n"),
+                    ("src/main.rs", "fn main() {}"),
+                ],
+            ),
+            (
+                "compose",
+                vec![(
+                    "compose.yaml",
+                    "services:\n  db:\n    image: postgres:16\n    ports:\n      - '5432:5432'\n",
+                )],
+            ),
+        ];
+
+        for (label, files) in fixtures {
+            let tmp = tempfile::tempdir().unwrap();
+            for (rel, content) in files {
+                let path = tmp.path().join(rel);
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                fs::write(path, content).unwrap();
+            }
+            let rep = crate::detect::detect_project(tmp.path(), "p1", &[], &[]);
+            let wbs = inspect_project_workbenches(tmp.path(), &rep.stacks, &rep.services);
+            assert!(!wbs.is_empty(), "{label} should emit a workbench card");
+            for wb in &wbs {
+                assert!(
+                    rep.stacks.contains(&wb.primary_stack),
+                    "{label}: primary stack {:?} missing from {:?}",
+                    wb.primary_stack,
+                    rep.stacks
+                );
+                for rec in &wb.recommended_action_names {
+                    assert!(
+                        rep.actions.iter().any(|a| a.name.eq_ignore_ascii_case(rec)),
+                        "{label}: recommended action '{rec}' missing from {:?}",
+                        rep.actions
+                            .iter()
+                            .map(|a| a.name.as_str())
+                            .collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+    }
+}

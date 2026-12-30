@@ -570,13 +570,13 @@ async fn handle_command(state: &Arc<EngineState>, cmd: EngineCommand) {
                             && s.args == det_svc.args
                     }) {
                         let mut touched = false;
-                        if cur.stack != det_svc.stack
-                            && det_svc
-                                .stack
-                                .as_ref()
-                                .is_some_and(crate::models::StackKind::is_mobile_metro)
+                        if let Some(ref det_stack) = det_svc.stack
+                            && crate::stack_workbench::is_stack_upgrade(
+                                cur.stack.as_ref(),
+                                det_stack,
+                            )
                         {
-                            cur.stack = det_svc.stack.clone();
+                            cur.stack = Some(det_stack.clone());
                             touched = true;
                         }
                         if cur.port.is_none() && det_svc.port.is_some() {
