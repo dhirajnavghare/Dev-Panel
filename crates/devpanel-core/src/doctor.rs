@@ -225,6 +225,48 @@ pub fn run_doctor(
         }
     }
 
+    // 6b. Comprehensive CLI developer tool inventory (zero subprocess spawning)
+    const KNOWN_TOOLS: &[&str] = &[
+        "git", "node", "npm", "pnpm", "yarn", "bun", "python3", "mkdocs", "uvicorn", "cargo",
+        "rustc", "trunk", "java", "mvn", "gradle", "php", "composer", "docker", "maestro",
+        "gitleaks", "caddy", "nginx", "make", "ollama", "adb", "xcrun",
+    ];
+    let mut found_tools = Vec::new();
+    let mut missing_tools = Vec::new();
+    for tool in KNOWN_TOOLS {
+        if find_executable_fast(tool) {
+            found_tools.push(*tool);
+        } else {
+            missing_tools.push(*tool);
+        }
+    }
+    checks.push(HealthCheckItem {
+        id: "cli-tools".into(),
+        category: "Toolchain".into(),
+        title: format!(
+            "Detected Developer Tools ({}/{})",
+            found_tools.len(),
+            KNOWN_TOOLS.len()
+        ),
+        severity: if found_tools.len() >= 4 {
+            CheckSeverity::Ok
+        } else {
+            CheckSeverity::Warning
+        },
+        detail: format!(
+            "Installed: {}{}",
+            found_tools.join(", "),
+            if missing_tools.is_empty() {
+                String::new()
+            } else {
+                format!(" | Not found: {}", missing_tools.join(", "))
+            }
+        ),
+        remediation: (!missing_tools.is_empty()).then(|| {
+            "Optional tools are only needed for projects that use them (e.g. `brew install pnpm mkdocs gitleaks ollama`).".into()
+        }),
+    });
+
     // 7. Unapproved repository commands
     let unapproved_count: usize = projects
         .iter()
@@ -499,4 +541,27 @@ fn check_private_dir_mode(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn check_private_dir_mode(_path: &Path) -> bool {
     true
+}
+
+fn find_executable_fast(tool: &str) -> bool {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.join(tool).is_file() {
+                return true;
+            }
+        }
+    }
+    let mut extra = vec![
+        std::path::PathBuf::from("/opt/homebrew/bin"),
+        std::path::PathBuf::from("/usr/local/bin"),
+        std::path::PathBuf::from("/usr/bin"),
+    ];
+    if let Some(base) = directories::BaseDirs::new() {
+        let h = base.home_dir();
+        extra.push(h.join(".cargo/bin"));
+        extra.push(h.join(".maestro/bin"));
+        extra.push(h.join("Library/Android/sdk/platform-tools"));
+        extra.push(h.join(".nvm/current/bin"));
+    }
+    extra.iter().any(|d| d.join(tool).is_file())
 }

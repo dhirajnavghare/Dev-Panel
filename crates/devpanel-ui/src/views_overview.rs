@@ -1549,6 +1549,9 @@ fn render_expo_dev_card(
             if info.has_metro_config {
                 status_badge(ui, Icon::Settings, "metro.config", p.text_muted);
             }
+            if info.has_maestro {
+                status_badge(ui, Icon::Check, "Maestro E2E", p.info);
+            }
             if info.new_arch_enabled == Some(true) {
                 status_badge(ui, Icon::Sparkle, "New Arch", p.ok);
             }

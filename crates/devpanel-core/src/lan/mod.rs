@@ -203,6 +203,32 @@ pub fn build_lan_activation_plan(
                 env.insert("BIND_ADDRESS".to_string(), "0.0.0.0".to_string());
                 env.insert("ROCKET_ADDRESS".to_string(), "0.0.0.0".to_string());
             }
+            Some(StackKind::FastApi | StackKind::Flask) => {
+                replace_or_push_flag(&mut args, "--host", "0.0.0.0");
+            }
+            Some(StackKind::Django) => {
+                let target = format!("0.0.0.0:{port}");
+                let mut replaced = false;
+                for arg in &mut args {
+                    if arg.starts_with("127.0.0.1:") || arg.starts_with("localhost:") {
+                        *arg = target.clone();
+                        replaced = true;
+                    }
+                }
+                if !replaced {
+                    args.push(target);
+                }
+            }
+            Some(StackKind::MkDocs) => {
+                replace_or_push_flag(&mut args, "--dev-addr", &format!("0.0.0.0:{port}"));
+            }
+            Some(StackKind::StaticSite) => {
+                replace_or_push_flag(&mut args, "--bind", "0.0.0.0");
+            }
+            Some(StackKind::CreateReactApp | StackKind::Fastify) => {
+                env.insert("HOST".to_string(), "0.0.0.0".to_string());
+                env.insert("BIND_ADDRESS".to_string(), "0.0.0.0".to_string());
+            }
             _ => {
                 env.insert("HOST".to_string(), "0.0.0.0".to_string());
                 env.insert("BIND_ADDRESS".to_string(), "0.0.0.0".to_string());
