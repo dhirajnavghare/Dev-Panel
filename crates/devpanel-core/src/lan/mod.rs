@@ -196,6 +196,11 @@ pub fn build_lan_activation_plan(
                     }
                 }
             }
+            Some(StackKind::RustCargo | StackKind::RustCargoWatch) => {
+                env.insert("HOST".to_string(), "0.0.0.0".to_string());
+                env.insert("BIND_ADDRESS".to_string(), "0.0.0.0".to_string());
+                env.insert("ROCKET_ADDRESS".to_string(), "0.0.0.0".to_string());
+            }
             _ => {
                 env.insert("HOST".to_string(), "0.0.0.0".to_string());
                 env.insert("BIND_ADDRESS".to_string(), "0.0.0.0".to_string());

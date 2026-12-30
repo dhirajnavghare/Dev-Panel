@@ -776,6 +776,7 @@ fn render_projects_workspace(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                 .clicked()
                 {
                     app.expo_info_cache.remove(&project.id);
+                    app.workbench_cache.remove(&project.id);
                     let _ = app.engine.send(EngineCommand::RedetectProject {
                         project_id: project.id.clone(),
                     });
@@ -936,6 +937,23 @@ fn render_projects_workspace(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
         .clone();
     if let Some(info) = expo_info {
         render_expo_dev_card(app, ui, p, &project, &info, &snap);
+        ui.add_space(SPACE_MD);
+    }
+
+    // Unified Stack Workbench Cards for every other supported language & framework
+    let workbenches = app
+        .workbench_cache
+        .entry(project.id.clone())
+        .or_insert_with(|| {
+            devpanel_core::stack_workbench::inspect_project_workbenches(
+                &project.root_path,
+                &project.detected_stacks,
+                &project.services,
+            )
+        })
+        .clone();
+    for wb in &workbenches {
+        render_stack_workbench_card(app, ui, p, &project, wb, &snap);
         ui.add_space(SPACE_MD);
     }
 
@@ -1109,6 +1127,317 @@ fn render_projects_workspace(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
     }
 }
 
+fn draw_qr_matrix(ui: &mut Ui, payload: &str) {
+    if let Ok(qr) = devpanel_core::lan::QrMatrix::generate(payload) {
+        let module_px = (128.0 / qr.size as f32).clamp(2.5, 5.5);
+        let quiet = 3;
+        let total_px = (qr.size + quiet * 2) as f32 * module_px;
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(total_px, total_px), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 8.0, egui::Color32::WHITE);
+        for y in 0..qr.size {
+            for x in 0..qr.size {
+                if qr.is_dark(x, y) {
+                    let cell = egui::Rect::from_min_size(
+                        rect.min
+                            + egui::vec2(
+                                (x + quiet) as f32 * module_px,
+                                (y + quiet) as f32 * module_px,
+                            ),
+                        egui::vec2(module_px, module_px),
+                    );
+                    ui.painter().rect_filled(cell, 0.0, egui::Color32::BLACK);
+                }
+            }
+        }
+    }
+}
+
+fn render_stack_workbench_card(
+    app: &mut DevPanelApp,
+    ui: &mut Ui,
+    p: &Palette,
+    project: &Project,
+    wb: &devpanel_core::stack_workbench::StackWorkbenchInfo,
+    snap: &devpanel_core::runtime::EngineSnapshot,
+) {
+    use devpanel_core::stack_workbench::BadgeTone;
+
+    let matching_svcs: Vec<&devpanel_core::models::ServiceConfig> = project
+        .services
+        .iter()
+        .filter(|s| {
+            s.stack
+                .as_ref()
+                .is_some_and(|st| wb.matched_stacks.contains(st))
+        })
+        .collect();
+    let primary_svc = matching_svcs
+        .iter()
+        .find(|s| s.port.is_some())
+        .or_else(|| matching_svcs.first())
+        .copied()
+        .cloned();
+    let primary_status = primary_svc
+        .as_ref()
+        .and_then(|s| snap.statuses.get(&s.id))
+        .cloned();
+    let active_port = primary_svc
+        .as_ref()
+        .and_then(|s| s.port)
+        .or(wb.default_port);
+
+    let match_ids: std::collections::BTreeSet<&str> =
+        matching_svcs.iter().map(|s| s.id.as_str()).collect();
+    let scoped_logs: Vec<_> = app
+        .workbench_logs
+        .iter()
+        .filter(|e| match_ids.contains(e.service_id.as_str()))
+        .cloned()
+        .collect();
+    let live_urls = devpanel_core::stack_workbench::extract_live_urls(&scoped_logs);
+
+    let lan_ip = snap.lan_ip.clone();
+    let lan_active = primary_status.as_ref().is_some_and(|st| st.lan_active);
+    let active_url = if lan_active {
+        primary_status
+            .as_ref()
+            .and_then(|st| st.active_url.clone())
+            .or_else(|| {
+                active_port
+                    .zip(lan_ip.as_deref())
+                    .map(|(port, ip)| format!("http://{ip}:{port}"))
+            })
+    } else {
+        live_urls
+            .network_url
+            .clone()
+            .or_else(|| live_urls.local_url.clone())
+            .or_else(|| primary_status.as_ref().and_then(|st| st.active_url.clone()))
+            .or_else(|| active_port.map(|port| format!("http://127.0.0.1:{port}")))
+    };
+
+    let missing_stack = !project.detected_stacks.contains(&wb.primary_stack);
+    let missing_port =
+        wb.default_port.is_some() && primary_svc.as_ref().is_some_and(|s| s.port.is_none());
+    let missing_actions: Vec<&String> = wb
+        .recommended_action_names
+        .iter()
+        .filter(|name| {
+            !project
+                .custom_actions
+                .iter()
+                .any(|a| a.name.eq_ignore_ascii_case(name))
+        })
+        .collect();
+    let needs_upgrade = missing_stack || missing_port || !missing_actions.is_empty();
+
+    let is_loopback = active_url
+        .as_deref()
+        .is_some_and(|u| u.contains("127.0.0.1") || u.contains("localhost"));
+
+    card(p).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(&wb.title)
+                    .size(TEXT_SECTION)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            for badge in &wb.badges {
+                let color = match badge.tone {
+                    BadgeTone::Accent => p.accent,
+                    BadgeTone::Info => p.info,
+                    BadgeTone::Ok => p.ok,
+                    BadgeTone::Warn => p.warn,
+                    BadgeTone::Muted => p.text_muted,
+                };
+                status_badge(ui, Icon::Layers, &badge.label, color);
+            }
+            if wb.is_docker_compose {
+                if snap.docker.any_daemon_ready {
+                    status_badge(ui, Icon::Check, "Docker Ready", p.ok);
+                } else {
+                    status_badge(ui, Icon::Alert, "Docker Stopped", p.warn);
+                }
+            }
+        });
+        ui.label(
+            RichText::new(&wb.subtitle)
+                .size(TEXT_CAPTION)
+                .color(p.text_muted),
+        );
+
+        if needs_upgrade {
+            ui.add_space(SPACE_XS);
+            subtle_panel(p).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    draw_icon(ui, Icon::Info, 14.0, p.warn);
+                    let detail = if !missing_actions.is_empty() {
+                        format!(
+                            "Upgrade available: add {} recommended {} action(s){}.",
+                            missing_actions.len(),
+                            wb.primary_stack.display_name(),
+                            if missing_port { " and default port" } else { "" }
+                        )
+                    } else if missing_port {
+                        format!(
+                            "Upgrade available: fill default port and refresh {} classification.",
+                            wb.primary_stack.display_name()
+                        )
+                    } else {
+                        format!(
+                            "Upgrade available: refresh project classification to {}.",
+                            wb.primary_stack.display_name()
+                        )
+                    };
+                    ui.label(
+                        RichText::new(detail)
+                            .size(TEXT_META)
+                            .color(p.text_secondary),
+                    );
+                    if primary_button(
+                        ui,
+                        p,
+                        Some(Icon::Refresh),
+                        &format!("Upgrade {} Setup", wb.primary_stack.display_name()),
+                    )
+                    .clicked()
+                    {
+                        app.expo_info_cache.remove(&project.id);
+                        app.workbench_cache.remove(&project.id);
+                        let _ = app.engine.send(EngineCommand::RedetectProject {
+                            project_id: project.id.clone(),
+                        });
+                    }
+                });
+            });
+        }
+
+        ui.add_space(SPACE_SM);
+        ui.horizontal_top(|ui| {
+            if let Some(ref url) = active_url {
+                draw_qr_matrix(ui, url);
+                ui.add_space(SPACE_MD);
+            }
+            ui.vertical(|ui| {
+                if let Some(ref url) = active_url {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(url)
+                                .monospace()
+                                .strong()
+                                .size(TEXT_BODY)
+                                .color(p.text_primary),
+                        );
+                        if lan_active {
+                            status_badge(ui, Icon::QrCode, "LAN Exposed", p.ok);
+                        } else if live_urls.network_url.is_some() || live_urls.local_url.is_some() {
+                            status_badge(ui, Icon::Check, "Live URL", p.ok);
+                        }
+                    });
+                    if is_loopback && primary_svc.as_ref().is_some_and(|s| s.port.is_some()) {
+                        ui.label(
+                            RichText::new(
+                                "Localhost URL — click 'Expose LAN QR' below to share with a phone on the same Wi-Fi.",
+                            )
+                            .size(TEXT_CAPTION)
+                            .color(p.warn),
+                        );
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("No HTTP port detected yet.")
+                            .size(TEXT_META)
+                            .color(p.text_muted),
+                    );
+                }
+
+                for note in &wb.notes {
+                    ui.label(
+                        RichText::new(note)
+                            .size(TEXT_CAPTION)
+                            .color(p.text_muted),
+                    );
+                }
+
+                ui.add_space(SPACE_SM);
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(ref url) = active_url {
+                        let copy_key = format!("wb_copy_{}_{}", project.id, wb.id);
+                        let c_lbl = if app.is_recently_copied(&copy_key) {
+                            "Copied!"
+                        } else {
+                            "Copy URL"
+                        };
+                        if secondary_button(ui, p, Some(Icon::Copy), c_lbl).clicked() {
+                            app.copy_with_feedback(
+                                ui.ctx(),
+                                &copy_key,
+                                url.clone(),
+                                "Copied URL to clipboard.",
+                            );
+                        }
+                        if secondary_button(ui, p, Some(Icon::ExternalLink), "Open Browser")
+                            .clicked()
+                            && let Err(e) = devpanel_core::macos_native::open_url(url)
+                        {
+                            app.push_toast(e.to_string(), true);
+                        }
+                    }
+                    if let Some(ref health) = wb.health_url
+                        && secondary_button(ui, p, Some(Icon::Activity), "Health Check")
+                            .on_hover_text(health)
+                            .clicked()
+                        && let Err(e) = devpanel_core::macos_native::open_url(health)
+                    {
+                        app.push_toast(e.to_string(), true);
+                    }
+                    if wb.is_docker_compose
+                        && !snap.docker.any_daemon_ready
+                        && secondary_button(ui, p, Some(Icon::Refresh), "Re-check Docker").clicked()
+                    {
+                        let _ = app.engine.send(EngineCommand::RefreshDocker);
+                    }
+                    if let Some(ref svc) = primary_svc {
+                        if secondary_button(ui, p, Some(Icon::Logs), "Logs").clicked() {
+                            app.drawer_open = true;
+                            app.drawer_tab = DrawerTab::ServiceLogs;
+                            app.drawer_service_id = Some(svc.id.clone());
+                        }
+                        if let Some(port) = svc.port {
+                            if lan_active {
+                                if secondary_button(ui, p, Some(Icon::Shield), "Restore Local")
+                                    .clicked()
+                                {
+                                    let _ = app.engine.send(
+                                        EngineCommand::RestoreLocalhostForService {
+                                            service_id: svc.id.clone(),
+                                        },
+                                    );
+                                }
+                            } else if primary_button(ui, p, Some(Icon::QrCode), "Expose LAN QR")
+                                .clicked()
+                            {
+                                app.lan_modal = Some(LanConfirmState {
+                                    service_id: svc.id.clone(),
+                                    service_name: svc.name.clone(),
+                                    port,
+                                    lan_ip: lan_ip
+                                        .clone()
+                                        .unwrap_or_else(|| "unavailable".into()),
+                                    active_plan: None,
+                                    qr: None,
+                                });
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    });
+}
+
 fn render_expo_dev_card(
     app: &mut DevPanelApp,
     ui: &mut Ui,
@@ -1145,7 +1474,7 @@ fn render_expo_dev_card(
     let svc_logs: Vec<_> = metro_svc
         .as_ref()
         .map(|s| {
-            app.expo_logs
+            app.workbench_logs
                 .iter()
                 .filter(|e| e.service_id == s.id)
                 .cloned()
@@ -1225,6 +1554,8 @@ fn render_expo_dev_card(
                     );
                     if primary_button(ui, p, Some(Icon::Refresh), "Upgrade to Expo Setup").clicked()
                     {
+                        app.expo_info_cache.remove(&project.id);
+                        app.workbench_cache.remove(&project.id);
                         let _ = app.engine.send(EngineCommand::RedetectProject {
                             project_id: project.id.clone(),
                         });
@@ -1236,29 +1567,7 @@ fn render_expo_dev_card(
         ui.add_space(SPACE_SM);
         ui.horizontal_top(|ui| {
             // Left: Crisp vector QR code rendered on white quiet zone
-            if let Ok(qr) = devpanel_core::lan::QrMatrix::generate(&active_qr_url) {
-                let module_px = (128.0 / qr.size as f32).clamp(2.5, 5.5);
-                let quiet = 3;
-                let total_px = (qr.size + quiet * 2) as f32 * module_px;
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(total_px, total_px), egui::Sense::hover());
-                ui.painter().rect_filled(rect, 8.0, egui::Color32::WHITE);
-                for y in 0..qr.size {
-                    for x in 0..qr.size {
-                        if qr.is_dark(x, y) {
-                            let cell = egui::Rect::from_min_size(
-                                rect.min
-                                    + egui::vec2(
-                                        (x + quiet) as f32 * module_px,
-                                        (y + quiet) as f32 * module_px,
-                                    ),
-                                egui::vec2(module_px, module_px),
-                            );
-                            ui.painter().rect_filled(cell, 0.0, egui::Color32::BLACK);
-                        }
-                    }
-                }
-            }
+            draw_qr_matrix(ui, &active_qr_url);
 
             ui.add_space(SPACE_MD);
 
