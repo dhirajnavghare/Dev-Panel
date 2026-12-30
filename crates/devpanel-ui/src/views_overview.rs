@@ -1353,6 +1353,13 @@ fn render_stack_workbench_card(
                     );
                 }
 
+                for warning in &wb.warnings {
+                    ui.horizontal_wrapped(|ui| {
+                        draw_icon(ui, Icon::Alert, 13.0, p.warn);
+                        ui.label(RichText::new(warning).size(TEXT_CAPTION).color(p.warn));
+                    });
+                }
+
                 for note in &wb.notes {
                     ui.label(
                         RichText::new(note)
@@ -1390,6 +1397,14 @@ fn render_stack_workbench_card(
                             .on_hover_text(health)
                             .clicked()
                         && let Err(e) = devpanel_core::macos_native::open_url(health)
+                    {
+                        app.push_toast(e.to_string(), true);
+                    }
+                    if let Some(ref docs) = wb.docs_url
+                        && secondary_button(ui, p, Some(Icon::ExternalLink), "API Docs")
+                            .on_hover_text(docs)
+                            .clicked()
+                        && let Err(e) = devpanel_core::macos_native::open_url(docs)
                     {
                         app.push_toast(e.to_string(), true);
                     }
@@ -1528,8 +1543,22 @@ fn render_expo_dev_card(
             if info.has_expo_router {
                 status_badge(ui, Icon::ExternalLink, "expo-router", p.text_muted);
             }
+            if info.has_dev_client {
+                status_badge(ui, Icon::Wrench, "expo-dev-client", p.warn);
+            }
+            if info.has_metro_config {
+                status_badge(ui, Icon::Settings, "metro.config", p.text_muted);
+            }
+            if info.new_arch_enabled == Some(true) {
+                status_badge(ui, Icon::Sparkle, "New Arch", p.ok);
+            }
             if info.has_eas_json {
-                status_badge(ui, Icon::Shield, "EAS", p.text_muted);
+                let eas_lbl = if info.eas_profiles.is_empty() {
+                    "EAS".to_string()
+                } else {
+                    format!("EAS: {}", info.eas_profiles.join("/"))
+                };
+                status_badge(ui, Icon::Shield, &eas_lbl, p.text_muted);
             }
             if info.has_ios_dir {
                 status_badge(ui, Icon::Monitor, "ios/", p.text_muted);
@@ -1646,6 +1675,35 @@ fn render_expo_dev_card(
                             }
                             Err(e) => {
                                 let _ = tx.send((e.to_string(), true));
+                            }
+                        });
+                    }
+                    if is_running
+                        && secondary_button(ui, p, Some(Icon::Activity), "Check Metro")
+                            .on_hover_text("Probe official Metro /status and /json/list endpoints")
+                            .clicked()
+                    {
+                        let tx = app.bg_toast_tx.clone();
+                        std::thread::spawn(move || {
+                            match devpanel_core::expo::metro_probe_status(port) {
+                                Ok(st) if st.running => {
+                                    let _ = tx.send((
+                                        format!(
+                                            "Metro healthy (packager-status:running) · {} connected target(s).",
+                                            st.connected_targets
+                                        ),
+                                        false,
+                                    ));
+                                }
+                                Ok(st) => {
+                                    let _ = tx.send((
+                                        format!("Metro responded unexpectedly: {}", st.raw_status),
+                                        true,
+                                    ));
+                                }
+                                Err(e) => {
+                                    let _ = tx.send((e.to_string(), true));
+                                }
                             }
                         });
                     }

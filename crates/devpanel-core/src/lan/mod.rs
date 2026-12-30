@@ -181,6 +181,8 @@ pub fn build_lan_activation_plan(
                 }
             }
             Some(StackKind::SpringBoot) => {
+                // Spring Boot relaxed binding honors SERVER_ADDRESS alongside CLI args.
+                env.insert("SERVER_ADDRESS".to_string(), "0.0.0.0".to_string());
                 let mut replaced = false;
                 for arg in &mut args {
                     if arg.starts_with("--server.address=") {
@@ -230,7 +232,8 @@ fn ensure_passthrough_separator(command: &str, args: &mut Vec<String>) {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(command);
-    if matches!(base, "npm" | "bun") && !args.iter().any(|a| a == "--") {
+    // Per official CLI docs: npm requires `--` to forward flags; pnpm v7+, yarn v1+, and bun forward directly.
+    if base == "npm" && !args.iter().any(|a| a == "--") {
         args.push("--".to_string());
     }
 }

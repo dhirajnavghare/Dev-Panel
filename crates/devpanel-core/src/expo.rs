@@ -13,7 +13,15 @@ use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 use std::time::Duration;
 
-/// Metadata extracted from a React Native or Expo project's `package.json` and `app.json`.
+/// Live Metro server health and connected debugging target count.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MetroStatus {
+    pub running: bool,
+    pub connected_targets: usize,
+    pub raw_status: String,
+}
+
+/// Metadata extracted from a React Native or Expo project's `package.json`, `app.json`, and `eas.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExpoProjectInfo {
     pub is_expo: bool,
@@ -26,6 +34,14 @@ pub struct ExpoProjectInfo {
     pub has_android_dir: bool,
     pub has_eas_json: bool,
     pub has_expo_router: bool,
+    #[serde(default)]
+    pub has_dev_client: bool,
+    #[serde(default)]
+    pub has_metro_config: bool,
+    #[serde(default)]
+    pub eas_profiles: Vec<String>,
+    #[serde(default)]
+    pub new_arch_enabled: Option<bool>,
 }
 
 impl ExpoProjectInfo {
@@ -63,9 +79,29 @@ pub fn inspect_expo_project(root: &Path) -> Option<ExpoProjectInfo> {
     let expo_ver = find_dep("expo");
     let rn_ver = find_dep("react-native");
     let has_expo_router = find_dep("expo-router").is_some();
+    let has_dev_client = find_dep("expo-dev-client").is_some();
+    let has_metro_config = [
+        "metro.config.js",
+        "metro.config.cjs",
+        "metro.config.mjs",
+        "metro.config.ts",
+    ]
+    .iter()
+    .any(|f| root.join(f).is_file());
+
+    let mut eas_profiles = Vec::new();
+    let has_eas_json = root.join("eas.json").is_file();
+    if has_eas_json
+        && let Ok(eas_raw) = fs::read_to_string(root.join("eas.json"))
+        && let Ok(eas_json) = serde_json::from_str::<serde_json::Value>(&eas_raw)
+        && let Some(builds) = eas_json.get("build").and_then(|v| v.as_object())
+    {
+        eas_profiles = builds.keys().cloned().collect();
+    }
 
     let mut scheme = None;
     let mut slug = None;
+    let mut new_arch_enabled = None;
     let mut has_app_json_expo = false;
     if let Ok(app_raw) = fs::read_to_string(root.join("app.json"))
         && let Ok(app_json) = serde_json::from_str::<serde_json::Value>(&app_raw)
@@ -82,6 +118,7 @@ pub fn inspect_expo_project(root: &Path) -> Option<ExpoProjectInfo> {
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string);
+        new_arch_enabled = expo_obj.get("newArchEnabled").and_then(|v| v.as_bool());
     }
 
     let has_app_config = [
@@ -108,8 +145,12 @@ pub fn inspect_expo_project(root: &Path) -> Option<ExpoProjectInfo> {
         slug,
         has_ios_dir: root.join("ios").is_dir(),
         has_android_dir: root.join("android").is_dir(),
-        has_eas_json: root.join("eas.json").is_file(),
+        has_eas_json,
         has_expo_router,
+        has_dev_client,
+        has_metro_config,
+        eas_profiles,
+        new_arch_enabled,
     })
 }
 
@@ -174,6 +215,47 @@ pub fn validate_expo_url(url: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Probes Metro's official `/status` and `/json/list` endpoints over loopback TCP.
+pub fn metro_probe_status(port: u16) -> Result<MetroStatus> {
+    let status_body = metro_http_get(port, "/status")?;
+    let running = status_body.contains("packager-status:running");
+    let connected_targets = metro_http_get(port, "/json/list")
+        .ok()
+        .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
+        .and_then(|v| v.as_array().map(|a| a.len()))
+        .unwrap_or(0);
+    Ok(MetroStatus {
+        running,
+        connected_targets,
+        raw_status: status_body.trim().to_string(),
+    })
+}
+
+fn metro_http_get(port: u16, path: &str) -> Result<String> {
+    let addr: SocketAddr = format!("127.0.0.1:{port}")
+        .parse()
+        .map_err(|e| DevPanelError::Validation(format!("Invalid Metro port: {e}")))?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_millis(1_000)).map_err(|e| {
+            DevPanelError::ExternalTool {
+                tool: "Metro".into(),
+                message: format!("Could not reach Metro on 127.0.0.1:{port} ({e})."),
+            }
+        })?;
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(1_000)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1_000)));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes())?;
+    let mut raw = Vec::new();
+    let _ = stream.take(64 * 1024).read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw);
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or(text.as_ref());
+    Ok(body.to_string())
 }
 
 /// Sends `POST /reload` directly to a local Metro dev server (zero new dependencies).
@@ -430,5 +512,61 @@ mod tests {
                 .windows(2)
                 .any(|w| w == ["--host", "lan"])
         );
+    }
+
+    #[test]
+    fn detects_dev_client_eas_profiles_and_probes_local_metro_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join("package.json"),
+            r#"{"name":"dc","dependencies":{"expo":"~58.0.0","expo-dev-client":"~5.0.0","react-native":"0.88.1"},"scripts":{"start":"expo start"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("app.json"),
+            r#"{"expo":{"name":"DC","slug":"dc","scheme":"dcapp","newArchEnabled":true}}"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("eas.json"),
+            r#"{"build":{"development":{},"preview":{},"production":{}}}"#,
+        )
+        .unwrap();
+        fs::write(tmp.path().join("metro.config.js"), "module.exports = {};").unwrap();
+        let info = inspect_expo_project(tmp.path()).unwrap();
+        assert!(info.has_dev_client);
+        assert!(info.has_metro_config);
+        assert_eq!(info.new_arch_enabled, Some(true));
+        assert_eq!(info.eas_profiles.len(), 3);
+        let rep = crate::detect::detect_project(tmp.path(), "p1", &[], &[]);
+        assert!(rep.actions.iter().any(|a| a.name == "Dev Client Mode"));
+        assert!(rep.actions.iter().any(|a| a.name == "Export Static Bundle"));
+
+        // Exercise real TCP probe against a loopback mock Metro server.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 512];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("GET /status ") {
+                        "packager-status:running"
+                    } else {
+                        r#"[{"id":"t1"},{"id":"t2"}]"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        let st = metro_probe_status(port).unwrap();
+        handle.join().unwrap();
+        assert!(st.running);
+        assert_eq!(st.connected_targets, 2);
     }
 }
