@@ -1,7 +1,7 @@
 use crate::error::{DevPanelError, Result};
 use crate::models::SCHEMA_VERSION;
 use chrono::Utc;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -133,6 +133,21 @@ pub fn write_backup_file(
         .unwrap_or("config");
     let ts = Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
     let backup_path = backup_dir.join(format!("{stem}.{reason}.{ts}.toml"));
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&backup_path)
+            .map_err(|source| DevPanelError::IoPath {
+                path: backup_path.clone(),
+                source,
+            })?
+    };
+    #[cfg(not(unix))]
     let mut file = File::create(&backup_path).map_err(|source| DevPanelError::IoPath {
         path: backup_path.clone(),
         source,
@@ -143,10 +158,5 @@ pub fn write_backup_file(
             path: backup_path.clone(),
             source,
         })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600));
-    }
     Ok(backup_path)
 }

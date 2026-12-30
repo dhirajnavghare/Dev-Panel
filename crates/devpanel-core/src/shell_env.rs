@@ -47,11 +47,28 @@ impl LoginShellEnv {
             }
         };
 
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Self::fallback(shell, "Login shell stdout unavailable".into());
+        };
+        // Drain stdout concurrently on a worker thread so large login profiles never deadlock on the pipe buffer.
+        let reader_handle = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            let _ = stdout
+                .by_ref()
+                .take(2 * 1024 * 1024)
+                .read_to_end(&mut bytes);
+            bytes
+        });
+
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     if !status.success() {
+                        let _ = reader_handle.join();
                         return Self::fallback(
                             shell,
                             format!(
@@ -65,6 +82,7 @@ impl LoginShellEnv {
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
+                        let _ = reader_handle.join();
                         return Self::fallback(
                             shell,
                             "Login shell capture timed out after 4s; using inherited environment."
@@ -74,19 +92,13 @@ impl LoginShellEnv {
                     std::thread::sleep(Duration::from_millis(25));
                 }
                 Err(e) => {
+                    let _ = reader_handle.join();
                     return Self::fallback(shell, format!("Login shell wait error: {e}"));
                 }
             }
         }
 
-        let Some(mut stdout) = child.stdout.take() else {
-            return Self::fallback(shell, "Login shell stdout unavailable".into());
-        };
-        let mut bytes = Vec::new();
-        use std::io::Read;
-        if stdout.read_to_end(&mut bytes).is_err() {
-            return Self::fallback(shell, "Failed reading login shell output".into());
-        }
+        let bytes = reader_handle.join().unwrap_or_default();
 
         let mut vars = BTreeMap::new();
         for chunk in bytes.split(|b| *b == 0) {
@@ -153,7 +165,7 @@ impl LoginShellEnv {
                 if is_secret_key(k) {
                     (k.clone(), "[REDACTED]".to_string())
                 } else {
-                    (k.clone(), v.clone())
+                    (k.clone(), crate::security::redact_text(v))
                 }
             })
             .collect()

@@ -442,8 +442,25 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                             "macOS Permissions & Privacy",
                             Some("DevPanel never bypasses TCC. Optional permissions can be opened directly in System Settings."),
                         );
+                        let refresh_perms = secondary_button(ui, p, Some(Icon::Refresh), "Re-check Permissions").clicked();
+                        let should_refresh = refresh_perms
+                            || app
+                                .cached_permissions
+                                .as_ref()
+                                .is_none_or(|(at, _)| at.elapsed() > std::time::Duration::from_secs(5));
+                        if should_refresh {
+                            app.cached_permissions = Some((
+                                std::time::Instant::now(),
+                                devpanel_core::permissions::inspect_macos_permissions(),
+                            ));
+                        }
+                        let perms = app
+                            .cached_permissions
+                            .as_ref()
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_default();
                         ui.add_space(SPACE_SM);
-                        for perm in devpanel_core::permissions::inspect_macos_permissions() {
+                        for perm in perms {
                             subtle_panel(p).show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.vertical(|ui| {
@@ -853,18 +870,29 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                                 );
                             }
                             if secondary_button(ui, p, Some(Icon::Refresh), "Rotate").clicked() {
+                                app.cached_keychain_mcp = None;
                                 let _ = app.engine.send(EngineCommand::RotateMcpToken);
                             }
                         });
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("HTTP Port:").size(TEXT_META));
-                            ui.add(egui::TextEdit::singleline(&mut app.http_port_draft).desired_width(80.0));
-                            if secondary_button(ui, p, Some(Icon::Check), "Save Port").clicked()
-                                && let Ok(port) = app.http_port_draft.parse::<u16>()
-                                && port > 0
-                            {
-                                cfg.mcp.http_port = port;
-                                changed = true;
+                            ui.add(
+                                egui::TextEdit::singleline(&mut app.http_port_draft)
+                                    .desired_width(80.0),
+                            );
+                            if secondary_button(ui, p, Some(Icon::Check), "Save Port").clicked() {
+                                match app.http_port_draft.trim().parse::<u16>() {
+                                    Ok(port) if port > 0 => {
+                                        cfg.mcp.http_port = port;
+                                        changed = true;
+                                    }
+                                    _ => {
+                                        app.push_toast(
+                                            "Enter a valid TCP port (1–65535).",
+                                            true,
+                                        );
+                                    }
+                                }
                             }
                         });
                     });

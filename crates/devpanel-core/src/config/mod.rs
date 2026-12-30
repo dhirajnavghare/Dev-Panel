@@ -430,6 +430,15 @@ impl ConfigStore {
             path: safe_backup.clone(),
             source,
         })?;
+        // Migrate older schema backups before validating and writing.
+        let (table, _) = crate::config::migrations::migrate_toml_text(
+            &target,
+            &raw,
+            &self.paths.backups_dir,
+            &crate::config::migrations::builtin_migrations(),
+        )?;
+        let raw = toml::to_string_pretty(&table)
+            .map_err(|e| DevPanelError::Config(format!("Backup serialize failed: {e}")))?;
         // Ensure valid TOML and validate target schema before touching live file.
         match stem {
             "config" => {
@@ -475,18 +484,38 @@ impl ConfigStore {
             && let Ok(existing) = fs::read_to_string(path)
         {
             let _ = write_backup_file(path, &existing, &self.paths.backups_dir, "bak");
-            self.prune_old_backups(40);
+            self.prune_old_backups(10);
         }
         let body = toml::to_string_pretty(value)
             .map_err(|e| DevPanelError::Serialization(format!("TOML encode failed: {e}")))?;
         atomic_write_file(path, body.as_bytes(), 0o600)
     }
 
-    fn prune_old_backups(&self, keep: usize) {
-        let backups = self.list_backups();
-        if backups.len() > keep {
-            for stale in &backups[keep..] {
-                let _ = fs::remove_file(stale);
+    fn prune_old_backups(&self, keep_per_stem: usize) {
+        let mut by_stem: std::collections::BTreeMap<String, Vec<PathBuf>> =
+            std::collections::BTreeMap::new();
+        for p in self.list_backups() {
+            let stem = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.split('.').next())
+                .unwrap_or("other")
+                .to_string();
+            by_stem.entry(stem).or_default().push(p);
+        }
+        let per_stem = keep_per_stem.max(5);
+        for (_, mut items) in by_stem {
+            items.sort_by_key(|p| {
+                std::cmp::Reverse(
+                    fs::metadata(p)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                )
+            });
+            if items.len() > per_stem {
+                for stale in &items[per_stem..] {
+                    let _ = fs::remove_file(stale);
+                }
             }
         }
     }

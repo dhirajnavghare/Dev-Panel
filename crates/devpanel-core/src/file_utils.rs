@@ -401,7 +401,7 @@ pub fn create_zip_archive(sources: &[PathBuf], output_zip: &Path) -> Result<usiz
         let base_parent = src.parent().unwrap_or(Path::new("."));
         for entry in WalkDir::new(src).follow_links(false).into_iter().flatten() {
             let p = entry.path();
-            if p.is_file() {
+            if entry.file_type().is_file() {
                 // Skip self-packing if output archive resides inside a source folder.
                 if let Some(ref oc) = out_canon
                     && p.canonicalize().ok().as_ref() == Some(oc)
@@ -425,9 +425,20 @@ pub fn create_zip_archive(sources: &[PathBuf], output_zip: &Path) -> Result<usiz
 
 pub fn extract_zip_safe(zip_path: &Path, dest_dir: &Path) -> Result<usize> {
     fs::create_dir_all(dest_dir)?;
+    let canon_dest = dest_dir
+        .canonicalize()
+        .map_err(|source| DevPanelError::IoPath {
+            path: dest_dir.to_owned(),
+            source,
+        })?;
     let file = File::open(zip_path)?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| DevPanelError::Validation(format!("Invalid ZIP archive: {e}")))?;
+    if archive.len() > 20_000 {
+        return Err(DevPanelError::Security(
+            "Archive exceeds 20,000 entry safety limit.".into(),
+        ));
+    }
     let mut extracted = 0usize;
     let mut total_written = 0u64;
     for i in 0..archive.len() {
@@ -441,29 +452,33 @@ pub fn extract_zip_safe(zip_path: &Path, dest_dir: &Path) -> Result<usize> {
         if rel.as_os_str().is_empty() {
             continue;
         }
-        let target = dest_dir.join(rel);
+        let target = crate::security::path_safety::resolve_within_root(&canon_dest, &rel)?;
         if entry.is_dir() {
             fs::create_dir_all(&target)?;
         } else {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
+                let _ = crate::security::path_safety::resolve_within_root(&canon_dest, parent)?;
             }
+            if let Ok(m) = fs::symlink_metadata(&target)
+                && m.file_type().is_symlink()
+            {
+                return Err(DevPanelError::Security(
+                    "Refusing to extract archive entry through existing symlink.".into(),
+                ));
+            }
+            let remaining = MAX_ARCHIVE_TOTAL_BYTES.saturating_sub(total_written);
+            let cap = MAX_ARCHIVE_FILE_BYTES.min(remaining);
             let mut out = File::create(&target)?;
-            let mut limited = entry.take(MAX_ARCHIVE_FILE_BYTES + 1);
+            let mut limited = entry.take(cap.saturating_add(1));
             let copied = io::copy(&mut limited, &mut out)?;
-            if copied > MAX_ARCHIVE_FILE_BYTES {
+            if copied > cap {
                 let _ = fs::remove_file(&target);
                 return Err(DevPanelError::Security(
-                    "Archive entry exceeded 512 MiB extraction safety cap.".into(),
+                    "Archive exceeded extraction safety size cap.".into(),
                 ));
             }
             total_written = total_written.saturating_add(copied);
-            if total_written > MAX_ARCHIVE_TOTAL_BYTES {
-                let _ = fs::remove_file(&target);
-                return Err(DevPanelError::Security(
-                    "Archive exceeded 2 GiB total extraction safety cap.".into(),
-                ));
-            }
             extracted += 1;
         }
     }
@@ -474,15 +489,22 @@ pub fn create_tar_gz_archive(sources: &[PathBuf], output_tgz: &Path) -> Result<u
     let file = File::create(output_tgz)?;
     let enc = GzEncoder::new(file, Compression::default());
     let mut builder = tar::Builder::new(enc);
+    builder.follow_symlinks(false);
     let mut count = 0usize;
     for src in sources {
+        let Ok(meta) = fs::symlink_metadata(src) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         let name = src
             .file_name()
             .ok_or_else(|| DevPanelError::Validation("Invalid source path".into()))?;
-        if src.is_dir() {
+        if meta.is_dir() {
             builder.append_dir_all(name, src)?;
             count += 1;
-        } else if src.is_file() {
+        } else if meta.is_file() {
             builder.append_path_with_name(src, name)?;
             count += 1;
         }
@@ -494,40 +516,62 @@ pub fn create_tar_gz_archive(sources: &[PathBuf], output_tgz: &Path) -> Result<u
 
 pub fn extract_tar_gz_safe(tgz_path: &Path, dest_dir: &Path) -> Result<usize> {
     fs::create_dir_all(dest_dir)?;
+    let canon_dest = dest_dir
+        .canonicalize()
+        .map_err(|source| DevPanelError::IoPath {
+            path: dest_dir.to_owned(),
+            source,
+        })?;
     let file = File::open(tgz_path)?;
     let dec = GzDecoder::new(file);
     let mut archive = tar::Archive::new(dec);
     let mut count = 0usize;
     let mut total_written = 0u64;
     for entry_res in archive.entries()? {
+        if count >= 20_000 {
+            return Err(DevPanelError::Security(
+                "TAR archive exceeds 20,000 entry safety limit.".into(),
+            ));
+        }
         let entry = entry_res?;
         let rel = safe_archive_rel_path(&entry.path()?.to_string_lossy())?;
         if rel.as_os_str().is_empty() {
             continue;
         }
-        let target = dest_dir.join(rel);
+        let target = crate::security::path_safety::resolve_within_root(&canon_dest, &rel)?;
         if entry.header().entry_type().is_dir() {
             fs::create_dir_all(&target)?;
         } else if entry.header().entry_type().is_file() {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
+                let _ = crate::security::path_safety::resolve_within_root(&canon_dest, parent)?;
             }
+            if let Ok(m) = fs::symlink_metadata(&target)
+                && m.file_type().is_symlink()
+            {
+                return Err(DevPanelError::Security(
+                    "Refusing to extract TAR entry through existing symlink.".into(),
+                ));
+            }
+            #[cfg(unix)]
+            let mode = entry.header().mode().ok().map(|m| m & 0o755);
+            let remaining = MAX_ARCHIVE_TOTAL_BYTES.saturating_sub(total_written);
+            let cap = MAX_ARCHIVE_FILE_BYTES.min(remaining);
             let mut out = File::create(&target)?;
-            let mut limited = entry.take(MAX_ARCHIVE_FILE_BYTES + 1);
+            let mut limited = entry.take(cap.saturating_add(1));
             let copied = io::copy(&mut limited, &mut out)?;
-            if copied > MAX_ARCHIVE_FILE_BYTES {
+            if copied > cap {
                 let _ = fs::remove_file(&target);
                 return Err(DevPanelError::Security(
-                    "TAR entry exceeded 512 MiB extraction safety cap.".into(),
+                    "TAR archive exceeded extraction safety size cap.".into(),
                 ));
+            }
+            #[cfg(unix)]
+            if let Some(m) = mode {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(m));
             }
             total_written = total_written.saturating_add(copied);
-            if total_written > MAX_ARCHIVE_TOTAL_BYTES {
-                let _ = fs::remove_file(&target);
-                return Err(DevPanelError::Security(
-                    "TAR archive exceeded 2 GiB total extraction safety cap.".into(),
-                ));
-            }
             count += 1;
         }
     }
@@ -572,8 +616,16 @@ pub fn apply_folder_sync(
     }
     let mut copied = 0usize;
     for (rel, _) in plan {
-        let from = src.join(rel);
-        let to = dst.join(rel);
+        let safe_rel = safe_archive_rel_path(&rel.to_string_lossy())?;
+        let from = crate::security::path_safety::resolve_within_root(src, &safe_rel)?;
+        let to = crate::security::path_safety::resolve_within_root(dst, &safe_rel)?;
+        if let Ok(m) = fs::symlink_metadata(&to)
+            && m.file_type().is_symlink()
+        {
+            return Err(DevPanelError::Security(
+                "Refusing to overwrite symlink during folder sync.".into(),
+            ));
+        }
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -628,5 +680,29 @@ mod tests {
         let prev = preview_batch_rename(&[a], &rule);
         assert_eq!(prev[0].new_name, "pre_a_001.txt");
         assert!(!prev[0].collision);
+
+        #[cfg(unix)]
+        {
+            // Archives must not follow symlinks or overwrite symlink targets on extraction.
+            let secret = tmp.path().join("secret.txt");
+            fs::write(&secret, "top-secret").unwrap();
+            let link = tmp.path().join("link.txt");
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            let z_sym = tmp.path().join("sym.zip");
+            assert_eq!(
+                create_zip_archive(std::slice::from_ref(&link), &z_sym).unwrap(),
+                0
+            );
+            let t_sym = tmp.path().join("sym.tar.gz");
+            assert_eq!(
+                create_tar_gz_archive(std::slice::from_ref(&link), &t_sym).unwrap(),
+                0
+            );
+
+            let out_sym = tmp.path().join("out_sym");
+            fs::create_dir_all(&out_sym).unwrap();
+            std::os::unix::fs::symlink(&secret, out_sym.join("a.txt")).unwrap();
+            assert!(extract_zip_safe(&z, &out_sym).is_err());
+        }
     }
 }

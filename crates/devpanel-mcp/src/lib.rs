@@ -195,6 +195,7 @@ impl ServerHandler for DevPanelMcpServer {
 #[derive(Clone)]
 pub struct HttpSecurityState {
     pub bearer_token: String,
+    pub token_file: Option<PathBuf>,
     pub allowed_hosts: Vec<String>,
     pub allowed_origins: Vec<String>,
 }
@@ -203,6 +204,7 @@ impl HttpSecurityState {
     pub fn localhost(port: u16, bearer_token: String) -> Self {
         Self {
             bearer_token,
+            token_file: None,
             allowed_hosts: vec![
                 format!("127.0.0.1:{port}"),
                 format!("localhost:{port}"),
@@ -214,6 +216,18 @@ impl HttpSecurityState {
                 format!("http://[::1]:{port}"),
             ],
         }
+    }
+
+    pub fn current_bearer_token(&self) -> String {
+        if let Some(ref tf) = self.token_file
+            && let Ok(raw) = std::fs::read_to_string(tf)
+        {
+            let trimmed = raw.trim().to_string();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+        self.bearer_token.clone()
     }
 }
 
@@ -289,7 +303,8 @@ async fn security_middleware(
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
-    if !verify_bearer_header(auth, &sec.bearer_token) {
+    let expected = sec.current_bearer_token();
+    if !verify_bearer_header(auth, &expected) {
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer realm=\"DevPanel MCP\"")],
@@ -308,7 +323,20 @@ pub fn build_http_router(
     bearer_token: String,
     redactor: Arc<SecretRedactor>,
 ) -> Router {
-    let sec = HttpSecurityState::localhost(port, bearer_token);
+    build_http_router_with_token_file(socket_path, port, bearer_token, None, redactor)
+}
+
+/// Builds the localhost-only Streamable HTTP axum Router, reloading rotated bearer tokens
+/// dynamically from `token_file` whenever present.
+pub fn build_http_router_with_token_file(
+    socket_path: PathBuf,
+    port: u16,
+    bearer_token: String,
+    token_file: Option<PathBuf>,
+    redactor: Arc<SecretRedactor>,
+) -> Router {
+    let mut sec = HttpSecurityState::localhost(port, bearer_token);
+    sec.token_file = token_file;
     let mut cfg = StreamableHttpServerConfig::default();
     cfg.allowed_origins = sec.allowed_origins.clone();
 

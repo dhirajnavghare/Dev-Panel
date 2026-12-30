@@ -68,6 +68,7 @@ impl TrayController {
         let mut running_count = 0usize;
         let mut total_count = 0usize;
         for p in projects {
+            sig_parts.push(format!("P:{}:{}", p.id, p.name));
             for s in &p.services {
                 total_count += 1;
                 let st = statuses
@@ -110,7 +111,7 @@ impl TrayController {
             let _ = menu.append_items(&[&start_all, &stop_all]);
             let _ = menu.append(&PredefinedMenuItem::separator());
 
-            for p in projects.iter().take(8) {
+            for p in projects {
                 let sub = Submenu::new(&p.name, true);
                 for s in &p.services {
                     let st = statuses

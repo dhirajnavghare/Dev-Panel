@@ -23,7 +23,7 @@ struct SecretPatterns {
 fn patterns() -> &'static SecretPatterns {
     static PATTERNS: OnceLock<SecretPatterns> = OnceLock::new();
     PATTERNS.get_or_init(|| SecretPatterns {
-        url_creds: Regex::new(r"(?i)([a-z][a-z0-9+.-]*://[^:\s/@]+:)([^@\s/]+)(@)").unwrap(),
+        url_creds: Regex::new(r"(?i)([a-z][a-z0-9+.-]*://[^:\s/@]+:)([^\s/]+)(@)").unwrap(),
         bearer_header: Regex::new(r"(?i)(authorization\s*[:=]\s*bearer\s+)([^\s,;'\x22]+)").unwrap(),
         basic_header: Regex::new(r"(?i)(authorization\s*[:=]\s*basic\s+)([^\s,;'\x22]+)").unwrap(),
         pem_block: Regex::new(
@@ -162,4 +162,17 @@ pub fn redact_text(input: &str) -> String {
 /// Returns `true` if redaction modified the string (meaning secret material was detected).
 pub fn contains_secret(input: &str) -> bool {
     redact_text(input) != input
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_url_passwords_containing_at_sign() {
+        let out = redact_text("postgres://admin:p@ss@word@127.0.0.1:5432/app");
+        assert!(!out.contains("p@ss"));
+        assert!(!out.contains("word@127"));
+        assert!(out.contains(REDACTED_MARKER));
+    }
 }

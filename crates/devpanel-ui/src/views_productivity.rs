@@ -613,8 +613,11 @@ pub fn render_quick_launcher(app: &mut DevPanelApp, ctx: &egui::Context, p: &Pal
                 }
             }
             LaunchKind::Clipboard(txt) => {
-                app.clipboard_watcher.write_text(&txt);
-                app.push_toast("Copied item back to clipboard.", false);
+                if app.clipboard_watcher.write_text(&txt) {
+                    app.push_toast("Copied item back to clipboard.", false);
+                } else {
+                    app.push_toast("Could not access the macOS clipboard.", true);
+                }
             }
             LaunchKind::ProcessFocus(pid) => {
                 app.monitor_state.proc_search = pid.to_string();
@@ -759,8 +762,11 @@ pub fn render_clipboard_manager(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette)
                             save_clipboard_if_opted_in(app);
                         }
                         if primary_button(ui, p, Some(Icon::Copy), "Copy").clicked() {
-                            app.clipboard_watcher.write_text(&item.content);
-                            app.push_toast("Copied to clipboard.", false);
+                            if app.clipboard_watcher.write_text(&item.content) {
+                                app.push_toast("Copied to clipboard.", false);
+                            } else {
+                                app.push_toast("Could not access the macOS clipboard.", true);
+                            }
                         }
                     });
                 });

@@ -87,13 +87,15 @@ pub fn discover_listening_ports(
     managed_pids: &BTreeMap<String, ProcessIdentity>,
 ) -> Vec<PortListener> {
     let my_uid = nix::unistd::geteuid().as_raw();
-    let pid_to_svc: BTreeMap<u32, (&str, &str)> = managed_services
-        .iter()
-        .filter_map(|svc| {
-            let ident = managed_pids.get(&svc.id)?;
-            Some((ident.pid, (svc.id.as_str(), svc.name.as_str())))
-        })
-        .collect();
+    let mut pid_to_svc: BTreeMap<u32, (&str, &str)> = BTreeMap::new();
+    for svc in managed_services {
+        if let Some(ident) = managed_pids.get(&svc.id) {
+            pid_to_svc.insert(ident.pid, (svc.id.as_str(), svc.name.as_str()));
+            for desc_pid in crate::process::platform::collect_descendant_pids(ident.pid) {
+                pid_to_svc.insert(desc_pid, (svc.id.as_str(), svc.name.as_str()));
+            }
+        }
+    }
 
     let mut listeners = scan_ports_libproc(my_uid);
 
@@ -271,10 +273,11 @@ fn scan_ports_lsof_fallback(my_uid: u32) -> Vec<PortListener> {
     let mut cur_uid: Option<u32> = None;
 
     for line in text.lines() {
-        let Some(tag) = line.chars().next() else {
+        let mut chars = line.chars();
+        let Some(tag) = chars.next() else {
             continue;
         };
-        let val = &line[1..];
+        let val = chars.as_str();
         match tag {
             'p' => {
                 cur_pid = val.parse::<u32>().unwrap_or(0);
@@ -538,10 +541,17 @@ pub fn build_dynamic_port_plan(svc: &ServiceConfig, new_port: u16) -> DynamicPor
             let mut replaced = false;
             for arg in &mut args {
                 if let Some((h, p)) = arg.rsplit_once(':')
+                    && !p.is_empty()
                     && p.chars().all(|c| c.is_ascii_digit())
                     && !h.is_empty()
                 {
                     *arg = format!("{h}:{new_port}");
+                    replaced = true;
+                } else if !arg.is_empty()
+                    && arg.chars().all(|c| c.is_ascii_digit())
+                    && arg.parse::<u16>().is_ok()
+                {
+                    *arg = port_str.clone();
                     replaced = true;
                 }
             }
@@ -567,12 +577,20 @@ pub fn build_dynamic_port_plan(svc: &ServiceConfig, new_port: u16) -> DynamicPor
             }
         }
         Some(StackKind::StaticSite) => {
-            if let Some(idx) = args.iter().position(|a| a == "http.server")
-                && let Some(slot) = args.get_mut(idx + 1)
-                && slot.chars().all(|c| c.is_ascii_digit())
-            {
-                *slot = port_str.clone();
-            } else {
+            let mut replaced = false;
+            if let Some(idx) = args.iter().position(|a| a == "http.server") {
+                for slot in args.iter_mut().skip(idx + 1) {
+                    if !slot.is_empty()
+                        && slot.chars().all(|c| c.is_ascii_digit())
+                        && slot.parse::<u16>().is_ok()
+                    {
+                        *slot = port_str.clone();
+                        replaced = true;
+                        break;
+                    }
+                }
+            }
+            if !replaced {
                 args.push(port_str.clone());
             }
         }
@@ -590,6 +608,24 @@ pub fn build_dynamic_port_plan(svc: &ServiceConfig, new_port: u16) -> DynamicPor
     }
 }
 
+/// Rewrites the `:old_port` authority segment in an HTTP URL to `:new_port`.
+pub fn rewrite_url_port(url: &str, old_port: u16, new_port: u16) -> String {
+    let needle = format!(":{old_port}");
+    if let Some(pos) = url.find(&needle) {
+        let after = pos + needle.len();
+        if url[after..].is_empty()
+            || url[after..].starts_with('/')
+            || url[after..].starts_with('?')
+            || url[after..].starts_with('#')
+        {
+            let mut out = url.to_string();
+            out.replace_range(pos..after, &format!(":{new_port}"));
+            return out;
+        }
+    }
+    url.to_string()
+}
+
 /// Rewrites a service's readiness probe target to match a dynamically assigned port.
 pub fn rewrite_probe_port(
     probe: &crate::models::ReadinessProbe,
@@ -604,13 +640,7 @@ pub fn rewrite_probe_port(
             }
         }
         crate::models::ReadinessProbe::Http { url, .. } => {
-            let needle = format!(":{old_port}");
-            if let Some(pos) = url.find(&needle) {
-                let after = pos + needle.len();
-                if url[after..].is_empty() || url[after..].starts_with('/') {
-                    url.replace_range(pos..after, &format!(":{new_port}"));
-                }
-            }
+            *url = rewrite_url_port(url, old_port, new_port);
         }
     }
     updated
@@ -851,5 +881,18 @@ mod tests {
             rewrite_probe_port(&tcp_probe, 3000, 3005),
             ReadinessProbe::Tcp { port: 3005, .. }
         ));
+
+        assert_eq!(
+            rewrite_url_port("http://127.0.0.1:8080?x=1", 8080, 8085),
+            "http://127.0.0.1:8085?x=1"
+        );
+        assert_eq!(
+            rewrite_url_port("http://127.0.0.1:8080#top", 8080, 8085),
+            "http://127.0.0.1:8085#top"
+        );
+        assert_eq!(
+            rewrite_url_port("http://127.0.0.1:80801/api", 8080, 8085),
+            "http://127.0.0.1:80801/api"
+        );
     }
 }

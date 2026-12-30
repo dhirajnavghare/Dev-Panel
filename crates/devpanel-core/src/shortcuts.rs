@@ -141,7 +141,8 @@ impl ShortcutsConfig {
 }
 
 pub fn normalize_binding(raw: &str) -> String {
-    raw.split('+')
+    let mut parts: Vec<String> = raw
+        .split('+')
         .map(|part| match part.trim().to_lowercase().as_str() {
             "option" | "opt" => "alt".to_string(),
             "command" | "super" | "meta" | "⌘" => "cmd".to_string(),
@@ -150,8 +151,16 @@ pub fn normalize_binding(raw: &str) -> String {
             "⌥" => "alt".to_string(),
             other => other.to_string(),
         })
-        .collect::<Vec<_>>()
-        .join("+")
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() <= 1 {
+        return parts.join("+");
+    }
+    let key = parts.pop().unwrap_or_default();
+    parts.sort();
+    parts.dedup();
+    parts.push(key);
+    parts.join("+")
 }
 
 /// Complete read-only shortcut reference combining preserved and new shortcuts.
@@ -198,5 +207,13 @@ mod tests {
             .insert(ShortcutAction::PortManager, "Alt+Space".into());
         let c = cfg.detect_conflicts();
         assert!(c.len() >= 2);
+
+        // Modifier order normalization treats Shift+Cmd+K and Cmd+Shift+K identically.
+        let mut cfg2 = ShortcutsConfig::default();
+        cfg2.bindings
+            .insert(ShortcutAction::FileExplorer, "Shift+Cmd+J".into());
+        cfg2.bindings
+            .insert(ShortcutAction::PortManager, "Cmd+Shift+J".into());
+        assert!(!cfg2.detect_conflicts().is_empty());
     }
 }

@@ -234,7 +234,11 @@ pub fn parse_gradle_includes(settings_text: &str) -> Vec<String> {
             .unwrap_or("");
         for s in RE_STR.captures_iter(args) {
             let name = s[1].trim().trim_start_matches(':');
-            if !name.is_empty() && !name.contains("..") && !out.contains(&name.to_string()) {
+            if !name.is_empty()
+                && !name.contains("..")
+                && !name.starts_with('/')
+                && !out.contains(&name.to_string())
+            {
                 out.push(name.to_string());
             }
         }
@@ -928,7 +932,7 @@ fn count_node_workspace_packages(root: &Path, pkg_json: &serde_json::Value) -> u
     }
     let mut count = 0usize;
     for pat in patterns {
-        if pat.starts_with('!') || pat.contains("..") {
+        if pat.starts_with('!') || pat.contains("..") || pat.starts_with('/') {
             continue;
         }
         let cleaned = pat.trim_end_matches("/*").trim_end_matches("/**");

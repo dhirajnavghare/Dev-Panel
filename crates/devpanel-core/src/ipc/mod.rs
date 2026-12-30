@@ -178,6 +178,13 @@ pub fn verify_socket_file_owner(socket_path: &Path) -> Result<()> {
                 socket_path.display()
             ))
         })?;
+        use std::os::unix::fs::FileTypeExt;
+        if !meta.file_type().is_socket() {
+            return Err(DevPanelError::Security(format!(
+                "Refusing non-socket path at {}",
+                socket_path.display()
+            )));
+        }
         let my_uid = nix::unistd::geteuid().as_raw();
         if meta.uid() != my_uid {
             return Err(DevPanelError::Security(format!(
@@ -220,7 +227,9 @@ pub async fn send_ipc_request(socket_path: &Path, req: &IpcRequest) -> Result<Ip
         .await
         .map_err(|e| DevPanelError::Ipc(format!("Failed writing IPC request: {e}")))?;
 
-    let mut reader = BufReader::new(stream);
+    use tokio::io::AsyncReadExt;
+    const MAX_IPC_LINE_BYTES: u64 = 1024 * 1024;
+    let mut reader = BufReader::new(stream.take(MAX_IPC_LINE_BYTES));
     let mut line = String::new();
     let n = tokio::time::timeout(
         std::time::Duration::from_secs(30),
@@ -231,6 +240,11 @@ pub async fn send_ipc_request(socket_path: &Path, req: &IpcRequest) -> Result<Ip
     .map_err(|e| DevPanelError::Ipc(format!("Failed reading IPC response: {e}")))?;
     if n == 0 {
         return Err(DevPanelError::Ipc("DevPanel closed IPC connection".into()));
+    }
+    if n as u64 >= MAX_IPC_LINE_BYTES && !line.ends_with('\n') {
+        return Err(DevPanelError::Ipc(
+            "IPC response exceeded 1 MiB safety limit".into(),
+        ));
     }
     serde_json::from_str(&line)
         .map_err(|e| DevPanelError::Ipc(format!("Malformed IPC response: {e}")))

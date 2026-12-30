@@ -58,12 +58,24 @@ impl AuditLog {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-                }
+            // Rotate audit log cleanly at 2 MiB so disk usage remains bounded.
+            const MAX_AUDIT_BYTES: u64 = 2 * 1024 * 1024;
+            if std::fs::metadata(path).is_ok_and(|m| m.len() >= MAX_AUDIT_BYTES) {
+                let rotated = path.with_extension("log.1");
+                let _ = std::fs::rename(path, rotated);
+            }
+            #[cfg(unix)]
+            let opened = {
+                use std::os::unix::fs::OpenOptionsExt;
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .mode(0o600)
+                    .open(path)
+            };
+            #[cfg(not(unix))]
+            let opened = OpenOptions::new().create(true).append(true).open(path);
+            if let Ok(mut file) = opened {
                 let _ = writeln!(file, "{line}");
             }
         }

@@ -693,7 +693,12 @@ fn render_projects_workspace(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
         return;
     }
 
-    let Some(project) = app.current_project().cloned() else {
+    let Some(project) = visible_projects
+        .iter()
+        .find(|pr| app.selected_project_id.as_deref() == Some(pr.id.as_str()))
+        .or_else(|| visible_projects.first())
+        .cloned()
+    else {
         return;
     };
 
@@ -1393,21 +1398,35 @@ fn render_stack_workbench_card(
                             app.push_toast(e.to_string(), true);
                         }
                     }
-                    if let Some(ref health) = wb.health_url
-                        && secondary_button(ui, p, Some(Icon::Activity), "Health Check")
-                            .on_hover_text(health)
+                    if let Some(ref health) = wb.health_url {
+                        let effective_health = match (wb.default_port, primary_status.as_ref().and_then(|s| s.active_port)) {
+                            (Some(def_p), Some(act_p)) if act_p != def_p => {
+                                devpanel_core::system::rewrite_url_port(health, def_p, act_p)
+                            }
+                            _ => health.clone(),
+                        };
+                        if secondary_button(ui, p, Some(Icon::Activity), "Health Check")
+                            .on_hover_text(&effective_health)
                             .clicked()
-                        && let Err(e) = devpanel_core::macos_native::open_url(health)
-                    {
-                        app.push_toast(e.to_string(), true);
+                            && let Err(e) = devpanel_core::macos_native::open_url(&effective_health)
+                        {
+                            app.push_toast(e.to_string(), true);
+                        }
                     }
-                    if let Some(ref docs) = wb.docs_url
-                        && secondary_button(ui, p, Some(Icon::ExternalLink), "API Docs")
-                            .on_hover_text(docs)
+                    if let Some(ref docs) = wb.docs_url {
+                        let effective_docs = match (wb.default_port, primary_status.as_ref().and_then(|s| s.active_port)) {
+                            (Some(def_p), Some(act_p)) if act_p != def_p => {
+                                devpanel_core::system::rewrite_url_port(docs, def_p, act_p)
+                            }
+                            _ => docs.clone(),
+                        };
+                        if secondary_button(ui, p, Some(Icon::ExternalLink), "API Docs")
+                            .on_hover_text(&effective_docs)
                             .clicked()
-                        && let Err(e) = devpanel_core::macos_native::open_url(docs)
-                    {
-                        app.push_toast(e.to_string(), true);
+                            && let Err(e) = devpanel_core::macos_native::open_url(&effective_docs)
+                        {
+                            app.push_toast(e.to_string(), true);
+                        }
                     }
                     if wb.is_docker_compose
                         && !snap.docker.any_daemon_ready
@@ -1417,11 +1436,14 @@ fn render_stack_workbench_card(
                     }
                     if let Some(ref svc) = primary_svc {
                         if secondary_button(ui, p, Some(Icon::Logs), "Logs").clicked() {
+                            if app.drawer_service_id.as_deref() != Some(svc.id.as_str()) {
+                                app.drawer_logs.clear();
+                            }
                             app.drawer_open = true;
                             app.drawer_tab = DrawerTab::ServiceLogs;
                             app.drawer_service_id = Some(svc.id.clone());
                         }
-                        if let Some(port) = svc.port {
+                        if let Some(port) = st_active_or_svc_port(primary_status.as_ref(), svc) {
                             if lan_active {
                                 if secondary_button(ui, p, Some(Icon::Shield), "Restore Local")
                                     .clicked()
@@ -1452,6 +1474,13 @@ fn render_stack_workbench_card(
             });
         });
     });
+}
+
+fn st_active_or_svc_port(
+    st: Option<&ServiceRuntimeStatus>,
+    svc: &devpanel_core::models::ServiceConfig,
+) -> Option<u16> {
+    st.and_then(|s| s.active_port).or(svc.port)
 }
 
 fn render_expo_dev_card(
@@ -1519,6 +1548,7 @@ fn render_expo_dev_card(
         .web_url
         .clone()
         .or(parsed.http_url.clone())
+        .or_else(|| lan_ip.as_deref().map(|ip| format!("http://{ip}:{port}")))
         .unwrap_or_else(|| format!("http://localhost:{port}"));
     let active_qr_url = if app.expo_qr_show_http {
         http_url.clone()
@@ -1920,11 +1950,15 @@ pub fn render_service_row(
                         probe_kind,
                         probe_target,
                         restart_policy: svc.restart_policy.unwrap_or(RestartPolicy::Disabled),
-                        approve_on_save: svc.approval.approved,
+                        // Never silently re-approve edits to an existing service command.
+                        approve_on_save: false,
                         source: svc.source,
                     });
                 }
                 if icon_button(ui, p, Icon::Logs, "View service logs", None).clicked() {
+                    if app.drawer_service_id.as_deref() != Some(svc.id.as_str()) {
+                        app.drawer_logs.clear();
+                    }
                     app.drawer_open = true;
                     app.drawer_tab = DrawerTab::ServiceLogs;
                     app.drawer_service_id = Some(svc.id.clone());
@@ -1958,7 +1992,11 @@ pub fn render_service_row(
                         });
                     }
                 }
-                if let Some(url) = st.active_url.clone().or_else(|| svc.browser_url())
+                if let Some(url) = st
+                    .active_url
+                    .clone()
+                    .or_else(|| st.active_port.map(|p| format!("http://127.0.0.1:{p}")))
+                    .or_else(|| svc.browser_url())
                     && icon_button(ui, p, Icon::ExternalLink, &format!("Open {url}"), Some(p.info))
                         .clicked()
                     && let Err(e) = devpanel_core::macos_native::open_url(&url)

@@ -413,7 +413,7 @@ fn parse_maven_modules(xml: &str) -> Vec<String> {
         LazyLock::new(|| Regex::new(r"(?s)<module>\s*([^<]+?)\s*</module>").expect("valid regex"));
     RE.captures_iter(xml)
         .filter_map(|c| c.get(1).map(|m| m.as_str().trim().to_string()))
-        .filter(|m| !m.is_empty() && !m.contains(".."))
+        .filter(|m| !m.is_empty() && !m.contains("..") && !m.starts_with('/'))
         .collect()
 }
 

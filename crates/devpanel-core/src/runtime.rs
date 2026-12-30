@@ -561,6 +561,13 @@ async fn handle_command(state: &Arc<EngineState>, cmd: EngineCommand) {
                 proj.detected_stacks = rep.stacks;
                 for ef in rep.env_files {
                     if !proj.env_files.contains(&ef) {
+                        if let Ok(entries) = load_env_file_views(&ef) {
+                            for entry in entries {
+                                if entry.is_secret {
+                                    state.redactor.register_secret(entry.raw_value);
+                                }
+                            }
+                        }
                         proj.env_files.push(ef);
                     }
                 }
@@ -697,8 +704,9 @@ async fn handle_command(state: &Arc<EngineState>, cmd: EngineCommand) {
                     .map(|p| p.services.iter().map(|s| s.id.clone()).collect())
                     .unwrap_or_default()
             };
-            for sid in service_ids {
-                let _ = state.supervisor.stop_service(&sid).await;
+            for sid in &service_ids {
+                let _ = state.supervisor.stop_service(sid).await;
+                state.active_lan_urls.write().await.remove(sid);
             }
             let mut b = state.bundle.write().await;
             b.projects.projects.retain(|p| p.id != project_id);
@@ -774,6 +782,7 @@ async fn handle_command(state: &Arc<EngineState>, cmd: EngineCommand) {
                 send_toast(state, e.to_string(), true).await;
                 return;
             }
+            state.supervisor.cancel_pending_restart(&service.id).await;
             if approve_now {
                 approve_service(&mut service, Some("Approved while saving edits".into()));
             } else {
@@ -802,6 +811,7 @@ async fn handle_command(state: &Arc<EngineState>, cmd: EngineCommand) {
             service_id,
         } => {
             let _ = state.supervisor.stop_service(&service_id).await;
+            state.active_lan_urls.write().await.remove(&service_id);
             let mut b = state.bundle.write().await;
             if let Some(p) = b.projects.projects.iter_mut().find(|p| p.id == project_id) {
                 p.services.retain(|s| s.id != service_id);
@@ -862,11 +872,28 @@ async fn handle_command(state: &Arc<EngineState>, cmd: EngineCommand) {
             mut action,
             approve_now,
         } => {
+            if let Err(e) = validate_argv(&action.command, &action.args) {
+                send_toast(state, e.to_string(), true).await;
+                return;
+            }
+            let cmd_line = if action.args.is_empty() {
+                action.command.clone()
+            } else {
+                format!("{} {}", action.command, action.args.join(" "))
+            };
+            if let Err(e) = enforce_command_allowed(&cmd_line) {
+                send_toast(state, e.to_string(), true).await;
+                return;
+            }
             let mut b = state.bundle.write().await;
             if let Some(p) = b.projects.projects.iter_mut().find(|p| p.id == project_id) {
                 let cwd = action.cwd.clone().unwrap_or_else(|| p.root_path.clone());
                 if approve_now {
                     approve_action(&mut action, &cwd, Some("Approved on save".into()));
+                } else {
+                    action.approval.approved = false;
+                    action.approval.approved_fingerprint = None;
+                    action.approval.approved_at = None;
                 }
                 if let Some(slot) = p.custom_actions.iter_mut().find(|a| a.id == action.id) {
                     *slot = action;
@@ -895,6 +922,12 @@ async fn handle_command(state: &Arc<EngineState>, cmd: EngineCommand) {
             push_snapshot(state).await;
         }
         EngineCommand::RestartService { service_id } => {
+            if let Some((svc, _)) = find_service_and_runtime(state, &service_id).await
+                && let Err(e) = crate::security::approval::ensure_service_approved(&svc)
+            {
+                send_toast(state, e.to_string(), true).await;
+                return;
+            }
             let _ = state.supervisor.stop_service(&service_id).await;
             if let Err(e) = start_service_with_deps(state, &service_id).await {
                 send_toast(state, e.to_string(), true).await;
@@ -978,7 +1011,8 @@ async fn handle_command(state: &Arc<EngineState>, cmd: EngineCommand) {
             let sys_defs = current_system_service_defs(state).await;
             for sid in &prof.system_service_ids {
                 if let Some(def) = sys_defs.iter().find(|d| &d.id == sid) {
-                    let _ = start_system_service(def);
+                    let def_c = def.clone();
+                    let _ = tokio::task::spawn_blocking(move || start_system_service(&def_c)).await;
                 }
             }
             // If template profile has no explicit IDs, match smartly by stack.
@@ -1380,6 +1414,16 @@ async fn handle_command(state: &Arc<EngineState>, cmd: EngineCommand) {
                 dets
             };
             let imported = import_discovered_project(&project, &selected_command_ids, &detectors);
+            // Register discovered `.env` secrets with the redactor immediately.
+            for ef in &imported.env_files {
+                if let Ok(entries) = load_env_file_views(ef) {
+                    for entry in entries {
+                        if entry.is_secret {
+                            state.redactor.register_secret(entry.raw_value);
+                        }
+                    }
+                }
+            }
             let name = imported.name.clone();
             let mut b = state.bundle.write().await;
             if !b
@@ -1431,14 +1475,6 @@ async fn handle_command(state: &Arc<EngineState>, cmd: EngineCommand) {
                 .await;
                 return;
             }
-            let lan_globally_enabled = {
-                let mut b = state.bundle.write().await;
-                if !b.app.lan.enabled {
-                    b.app.lan.enabled = true;
-                    let _ = state.store.save_app(&b.app);
-                }
-                b.app.lan.enabled
-            };
             let current_status = state.supervisor.status(&service_id).await;
             let mut lan_target_svc = svc.clone();
             if let Some(active_port) = current_status.active_port
@@ -1449,18 +1485,21 @@ async fn handle_command(state: &Arc<EngineState>, cmd: EngineCommand) {
                 lan_target_svc.args = dplan.modified_args;
                 lan_target_svc.env.extend(dplan.extra_env);
             }
-            let plan = match build_lan_activation_plan(
-                &lan_target_svc,
-                lan_globally_enabled,
-                confirmed,
-                None,
-            ) {
+            // Validate LAN plan BEFORE persisting `lan.enabled = true`.
+            let plan = match build_lan_activation_plan(&lan_target_svc, true, confirmed, None) {
                 Ok(p) => p,
                 Err(e) => {
                     send_toast(state, e.to_string(), true).await;
                     return;
                 }
             };
+            {
+                let mut b = state.bundle.write().await;
+                if !b.app.lan.enabled {
+                    b.app.lan.enabled = true;
+                    let _ = state.store.save_app(&b.app);
+                }
+            }
             // Restart service with LAN bind override after validation succeeded.
             let _ = state.supervisor.stop_service(&service_id).await;
             let mut lan_svc = lan_target_svc;
@@ -1656,7 +1695,9 @@ async fn start_services_ordered(state: &Arc<EngineState>, targets: &[String]) ->
             }
             // Handle system service dependency if referenced.
             if let Some(sys_def) = sys_defs.iter().find(|d| d.id == sid) {
-                let snap = query_launchctl_snapshot();
+                let snap = tokio::task::spawn_blocking(query_launchctl_snapshot)
+                    .await
+                    .unwrap_or_default();
                 let st = inspect_system_service(sys_def, &snap, false);
                 if st.state != crate::system::SystemServiceState::Running {
                     let def_c = sys_def.clone();
@@ -1710,7 +1751,21 @@ async fn start_services_ordered(state: &Arc<EngineState>, targets: &[String]) ->
             {
                 let pids = collect_managed_pids(state).await;
                 let already_reserved = reserved_ports.contains(&port);
-                let avail = check_port_availability(port, &all_svcs, &pids);
+                let svcs_c = all_svcs.clone();
+                let pids_c = pids.clone();
+                let avail = tokio::task::spawn_blocking(move || {
+                    check_port_availability(port, &svcs_c, &pids_c)
+                })
+                .await
+                .unwrap_or(crate::system::PortAvailability {
+                    port,
+                    ipv4_loopback_free: true,
+                    ipv6_loopback_free: true,
+                    ipv4_any_free: true,
+                    listeners: Vec::new(),
+                    available: true,
+                    suggested_free_port: None,
+                });
                 if already_reserved || !avail.available {
                     let owner = if already_reserved {
                         "another service starting in this batch".into()
@@ -1886,11 +1941,13 @@ async fn handle_uds_client(state: Arc<EngineState>, stream: UnixStream) {
             .record("ipc", "reject_peer", e.to_string(), false);
         return;
     }
+    use tokio::io::AsyncReadExt;
+    const MAX_IPC_LINE_BYTES: u64 = 1024 * 1024;
     let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
+    let mut reader = BufReader::new(read_half.take(MAX_IPC_LINE_BYTES));
     let mut line = String::new();
     match tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line)).await {
-        Ok(Ok(n)) if n > 0 => {}
+        Ok(Ok(n)) if n > 0 && ((n as u64) < MAX_IPC_LINE_BYTES || line.ends_with('\n')) => {}
         _ => return,
     }
 
@@ -2003,8 +2060,11 @@ async fn dispatch_ipc_request(state: &Arc<EngineState>, req: IpcRequest) -> IpcR
             state
                 .audit
                 .record("mcp", "restart_service", &service_id, true);
-            if find_service_and_runtime(state, &service_id).await.is_none() {
+            let Some((svc, _)) = find_service_and_runtime(state, &service_id).await else {
                 return IpcResponse::err(format!("Service '{service_id}' not found"));
+            };
+            if let Err(e) = crate::security::approval::ensure_service_approved(&svc) {
+                return IpcResponse::err(e.to_string());
             }
             let _ = state.supervisor.stop_service(&service_id).await;
             match start_service_with_deps(state, &service_id).await {
@@ -2022,7 +2082,14 @@ async fn dispatch_ipc_request(state: &Arc<EngineState>, req: IpcRequest) -> IpcR
             stream,
             search,
         } => {
-            let max_allowed = state.bundle.read().await.app.mcp.max_log_lines.min(500);
+            let max_allowed = state
+                .bundle
+                .read()
+                .await
+                .app
+                .mcp
+                .max_log_lines
+                .clamp(1, 500);
             let bounded_limit = limit.unwrap_or(100).clamp(1, max_allowed);
             state.audit.record(
                 "mcp",

@@ -50,6 +50,7 @@ pub enum FileUtilResult {
     ArchiveOp(Result<String, String>),
     SyncPreview(Result<Vec<(PathBuf, &'static str)>, String>),
     SyncApplied(Result<usize, String>),
+    Error(String),
 }
 
 pub struct UtilitiesState {
@@ -88,6 +89,7 @@ pub struct UtilitiesState {
     pub tcp_result: Option<String>,
     pub tcp_rx: Option<std::sync::mpsc::Receiver<Result<u128, String>>>,
     pub hosts: Vec<HostEntry>,
+    pub pending_hosts: Vec<HostEntry>,
     pub new_host_ip: String,
     pub new_host_name: String,
     pub hosts_preview: Option<String>,
@@ -133,6 +135,7 @@ impl Default for UtilitiesState {
             tcp_result: None,
             tcp_rx: None,
             hosts: Vec::new(),
+            pending_hosts: Vec::new(),
             new_host_ip: "127.0.0.1".into(),
             new_host_name: "local.test".into(),
             hosts_preview: None,
@@ -178,7 +181,8 @@ pub fn render_file_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
             | FileUtilResult::RenameApplied(Err(e))
             | FileUtilResult::ArchiveOp(Err(e))
             | FileUtilResult::SyncPreview(Err(e))
-            | FileUtilResult::SyncApplied(Err(e)) => app.push_toast(e, true),
+            | FileUtilResult::SyncApplied(Err(e))
+            | FileUtilResult::Error(e) => app.push_toast(e, true),
         }
     }
     let file_busy = app.utils_state.file_rx.is_some();
@@ -399,11 +403,19 @@ pub fn render_file_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                                 "Scanning folder for rename…",
                                 move || {
                                     let mut files = Vec::new();
-                                    if let Ok(rd) = std::fs::read_dir(&dir) {
-                                        for e in rd.flatten() {
-                                            if e.path().is_file() {
-                                                files.push(e.path());
+                                    match std::fs::read_dir(&dir) {
+                                        Ok(rd) => {
+                                            for e in rd.flatten() {
+                                                if e.path().is_file() {
+                                                    files.push(e.path());
+                                                }
                                             }
+                                        }
+                                        Err(e) => {
+                                            return FileUtilResult::Error(format!(
+                                                "Cannot read folder '{}': {e}",
+                                                dir.display()
+                                            ));
                                         }
                                     }
                                     files.sort();
@@ -839,17 +851,34 @@ pub fn render_system_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                     ui.add(egui::TextEdit::singleline(&mut app.utils_state.new_host_ip).desired_width(120.0));
                     ui.add(egui::TextEdit::singleline(&mut app.utils_state.new_host_name).desired_width(200.0));
                     if secondary_button(ui, p, Some(Icon::Plus), "Add to Preview").clicked() {
-                        app.utils_state.hosts.push(HostEntry {
-                            ip: app.utils_state.new_host_ip.trim().to_string(),
-                            hostnames: app.utils_state.new_host_name.trim().to_string(),
-                            comment: Some("DevPanel preview".into()),
-                            enabled: true,
-                        });
-                        app.utils_state.hosts_preview =
-                            Some(format_hosts_preview(&app.utils_state.hosts));
+                        let ip = app.utils_state.new_host_ip.trim();
+                        let host = app.utils_state.new_host_name.trim();
+                        let valid_ip = ip.parse::<std::net::IpAddr>().is_ok();
+                        let valid_host = !host.is_empty()
+                            && host.split_whitespace().all(|tok| {
+                                tok.chars().all(|c| {
+                                    c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')
+                                })
+                            });
+                        if !valid_ip {
+                            app.push_toast(format!("Invalid IP address '{ip}'."), true);
+                        } else if !valid_host {
+                            app.push_toast(format!("Invalid hostname '{host}'."), true);
+                        } else {
+                            app.utils_state.pending_hosts.push(HostEntry {
+                                ip: ip.to_string(),
+                                hostnames: host.to_string(),
+                                comment: Some("DevPanel preview".into()),
+                                enabled: true,
+                            });
+                            let mut combined = app.utils_state.hosts.clone();
+                            combined.extend(app.utils_state.pending_hosts.iter().cloned());
+                            app.utils_state.hosts_preview = Some(format_hosts_preview(&combined));
+                        }
                     }
                     if secondary_button(ui, p, Some(Icon::Refresh), "Reload /etc/hosts").clicked() {
                         app.utils_state.hosts = read_hosts_file();
+                        app.utils_state.pending_hosts.clear();
                         app.utils_state.hosts_preview = None;
                     }
                 });
@@ -878,6 +907,7 @@ pub fn render_system_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                                 );
                             }
                             if secondary_button(ui, p, None, "Clear Preview").clicked() {
+                                app.utils_state.pending_hosts.clear();
                                 app.utils_state.hosts_preview = None;
                             }
                         });
@@ -962,9 +992,16 @@ fn path_picker_row(ui: &mut Ui, p: &Palette, label: &str, value: &mut String, pi
         ui.add(
             egui::TextEdit::singleline(value)
                 .font(egui::TextStyle::Monospace)
-                .desired_width(340.0),
+                .desired_width(300.0),
         );
-        if secondary_button(ui, p, Some(Icon::Folder), "Browse…").clicked() {
+        if secondary_button(
+            ui,
+            p,
+            Some(Icon::Folder),
+            if pick_dir { "Folder…" } else { "File…" },
+        )
+        .clicked()
+        {
             let picked = if pick_dir {
                 rfd::FileDialog::new().pick_folder()
             } else {
@@ -973,6 +1010,12 @@ fn path_picker_row(ui: &mut Ui, p: &Palette, label: &str, value: &mut String, pi
             if let Some(pt) = picked {
                 *value = pt.to_string_lossy().into_owned();
             }
+        }
+        if !pick_dir
+            && secondary_button(ui, p, Some(Icon::Folder), "Folder…").clicked()
+            && let Some(pt) = rfd::FileDialog::new().pick_folder()
+        {
+            *value = pt.to_string_lossy().into_owned();
         }
     });
 }

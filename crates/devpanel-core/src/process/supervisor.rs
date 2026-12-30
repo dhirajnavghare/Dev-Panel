@@ -23,7 +23,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use sysinfo::{Pid as SysPid, ProcessesToUpdate, System};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::process::Command;
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use uuid::Uuid;
@@ -91,6 +91,7 @@ pub struct ProcessSupervisor {
     events_tx: mpsc::Sender<SupervisorEvent>,
     sysinfo: Arc<Mutex<System>>,
     restart_attempts: Arc<Mutex<HashMap<String, u32>>>,
+    restart_gen: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl ProcessSupervisor {
@@ -113,7 +114,15 @@ impl ProcessSupervisor {
             events_tx,
             sysinfo: Arc::new(Mutex::new(System::new())),
             restart_attempts: Arc::new(Mutex::new(HashMap::new())),
+            restart_gen: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Cancels any queued crash-recovery restart for `service_id` (called on stop, delete, or edit).
+    pub async fn cancel_pending_restart(&self, service_id: &str) {
+        let mut gens = self.restart_gen.lock().await;
+        let next = gens.get(service_id).copied().unwrap_or(0).wrapping_add(1);
+        gens.insert(service_id.to_string(), next);
     }
 
     pub async fn update_config(&self, cfg: SupervisorConfig) {
@@ -418,7 +427,16 @@ impl ProcessSupervisor {
             // 6. Spawn in its own process group (`process_group(0)`).
             let mut cmd = if svc.use_shell {
                 let mut c = Command::new("/bin/sh");
-                c.arg("-c").arg(&effective_cmd_display);
+                let shell_cmd = if effective_args.is_empty() {
+                    svc.command.clone()
+                } else {
+                    let quoted_args: Vec<String> = effective_args
+                        .iter()
+                        .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+                        .collect();
+                    format!("{} {}", svc.command, quoted_args.join(" "))
+                };
+                c.arg("-c").arg(shell_cmd);
                 c
             } else {
                 let mut c = Command::new(&svc.command);
@@ -455,7 +473,19 @@ impl ProcessSupervisor {
                 }
             };
 
-            let raw_pid = child.id().unwrap_or(0);
+            let raw_pid = match child.id() {
+                Some(pid) if pid > 1 => pid,
+                _ => {
+                    let _ = child.kill().await;
+                    let msg = format!(
+                        "Spawned process '{}' did not report a valid PID",
+                        svc.command
+                    );
+                    self.set_status_state(&svc.id, ServiceLifecycle::Failed, Some(msg.clone()))
+                        .await;
+                    return Err(DevPanelError::Process(msg));
+                }
+            };
             let identity = capture_process_identity(raw_pid).unwrap_or(ProcessIdentity {
                 pid: raw_pid,
                 pgid: raw_pid,
@@ -552,21 +582,21 @@ impl ProcessSupervisor {
                 true,
             );
 
-            // 7. Spawn non-blocking stdout & stderr readers.
+            // 7. Spawn non-blocking stdout & stderr readers (lossy UTF-8 so binary output never kills log streaming).
             if let Some(stdout) = child.stdout.take() {
                 let logs = self.logs.clone();
                 let sid = svc.id.clone();
                 let sname = svc.name.clone();
                 let tx = self.events_tx.clone();
                 tokio::spawn(async move {
-                    let mut lines = BufReader::new(stdout).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
+                    spawn_lossy_line_reader(stdout, move |line| {
                         logs.push(&sid, &sname, LogStream::Stdout, &line);
                         let _ = tx.try_send(SupervisorEvent::LogLine {
                             service_id: sid.clone(),
                             stream: LogStream::Stdout,
                         });
-                    }
+                    })
+                    .await;
                 });
             }
             if let Some(stderr) = child.stderr.take() {
@@ -575,14 +605,14 @@ impl ProcessSupervisor {
                 let sname = svc.name.clone();
                 let tx = self.events_tx.clone();
                 tokio::spawn(async move {
-                    let mut lines = BufReader::new(stderr).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
+                    spawn_lossy_line_reader(stderr, move |line| {
                         logs.push(&sid, &sname, LogStream::Stderr, &line);
                         let _ = tx.try_send(SupervisorEvent::LogLine {
                             service_id: sid.clone(),
                             stream: LogStream::Stderr,
                         });
-                    }
+                    })
+                    .await;
                 });
             }
 
@@ -700,6 +730,12 @@ impl ProcessSupervisor {
                             }
                         };
                         if attempt <= defaults.max_retries {
+                            let my_gen = {
+                                let mut gens = sup.restart_gen.lock().await;
+                                let g = gens.get(&sid).copied().unwrap_or(0);
+                                gens.entry(sid.clone()).or_insert(g);
+                                g
+                            };
                             let delay_ms = ((defaults.initial_delay_ms as f64)
                                 * defaults.multiplier.powi((attempt - 1) as i32))
                             .min(defaults.max_delay_ms as f64)
@@ -723,19 +759,31 @@ impl ProcessSupervisor {
                                 true,
                             );
                             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                            // Re-check user didn't already start or remove it.
-                            if !sup.is_running(&sid).await {
-                                let _ = sup
-                                    .start_service(
-                                        &handle.service_snapshot,
-                                        &base_env_cloned,
-                                        &handle.extra_env,
-                                        false,
-                                        None,
-                                        None,
-                                        true,
-                                    )
-                                    .await;
+                            // Re-check user didn't stop, delete, edit, or restart the service during backoff.
+                            let current_gen =
+                                sup.restart_gen.lock().await.get(&sid).copied().unwrap_or(0);
+                            if current_gen == my_gen && !sup.is_running(&sid).await {
+                                // Never silently re-expose a LAN-bound snapshot on crash recovery.
+                                if handle.lan_was_active {
+                                    sup.logs.push(
+                                        &sid,
+                                        &sname,
+                                        LogStream::System,
+                                        "Skipped automatic restart of LAN-exposed service; restart manually to restore localhost.",
+                                    );
+                                } else {
+                                    let _ = sup
+                                        .start_service(
+                                            &handle.service_snapshot,
+                                            &base_env_cloned,
+                                            &handle.extra_env,
+                                            false,
+                                            None,
+                                            None,
+                                            true,
+                                        )
+                                        .await;
+                                }
                             }
                         } else {
                             sup.logs.push(
@@ -768,6 +816,7 @@ impl ProcessSupervisor {
     /// Gracefully stops a managed service (including re-attached services) with PGID escalation
     /// and descendant orphan cleanup.
     pub async fn stop_service(&self, service_id: &str) -> Result<()> {
+        self.cancel_pending_restart(service_id).await;
         let (stop_tx, identity, name, lan_was_active, original_bind_host) = {
             let mut handles = self.handles.lock().await;
             let Some(handle) = handles.get_mut(service_id) else {
@@ -1096,23 +1145,19 @@ impl ActionRunner {
             if let Some(out) = stdout {
                 let tx = line_tx.clone();
                 tokio::spawn(async move {
-                    let mut lines = BufReader::new(out).lines();
-                    while let Ok(Some(l)) = lines.next_line().await {
-                        if tx.send((LogStream::Stdout, l)).await.is_err() {
-                            break;
-                        }
-                    }
+                    spawn_lossy_line_reader(out, move |l| {
+                        let _ = tx.try_send((LogStream::Stdout, l));
+                    })
+                    .await;
                 });
             }
             if let Some(err) = stderr {
                 let tx = line_tx.clone();
                 tokio::spawn(async move {
-                    let mut lines = BufReader::new(err).lines();
-                    while let Ok(Some(l)) = lines.next_line().await {
-                        if tx.send((LogStream::Stderr, l)).await.is_err() {
-                            break;
-                        }
-                    }
+                    spawn_lossy_line_reader(err, move |l| {
+                        let _ = tx.try_send((LogStream::Stderr, l));
+                    })
+                    .await;
                 });
             }
             drop(line_tx);
@@ -1194,6 +1239,35 @@ impl ActionRunner {
             true
         } else {
             false
+        }
+    }
+}
+
+/// Reads newline-delimited byte streams using lossy UTF-8 decoding with a 64 KiB line cap,
+/// so binary or invalid UTF-8 output never kills the log reader loop.
+async fn spawn_lossy_line_reader<R, F>(reader: R, mut on_line: F)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    F: FnMut(String),
+{
+    use tokio::io::AsyncBufReadExt;
+    const MAX_LINE_BYTES: usize = 64 * 1024;
+    let mut buf_reader = BufReader::new(reader);
+    let mut buf = Vec::with_capacity(512);
+    loop {
+        buf.clear();
+        match buf_reader.read_until(b'\n', &mut buf).await {
+            Ok(0) => break,
+            Ok(_) => {
+                while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                    buf.pop();
+                }
+                if buf.len() > MAX_LINE_BYTES {
+                    buf.truncate(MAX_LINE_BYTES);
+                }
+                on_line(String::from_utf8_lossy(&buf).into_owned());
+            }
+            Err(_) => break,
         }
     }
 }

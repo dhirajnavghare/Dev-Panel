@@ -117,7 +117,33 @@ pub fn terminate_process_verified(
             "Refusing to terminate PID 0/1 or DevPanel itself.".into(),
         ));
     }
+    if cfg!(target_os = "macos") && identity.start_time_sec == 0 && identity.start_time_usec == 0 {
+        return Err(DevPanelError::Security(
+            "Refusing to signal process without verified start-time identity.".into(),
+        ));
+    }
     verify_ownership(&identity)?;
+    // Refuse protected system processes by live executable name.
+    if let Ok(bsd) = libproc::libproc::proc_pid::pidinfo::<libproc::libproc::bsd_info::BSDInfo>(
+        identity.pid as i32,
+        0,
+    ) {
+        let raw_name: Vec<u8> = bsd
+            .pbi_comm
+            .iter()
+            .take_while(|b| **b != 0)
+            .map(|b| *b as u8)
+            .collect();
+        let name = String::from_utf8_lossy(&raw_name);
+        if PROTECTED_NAMES
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&name))
+        {
+            return Err(DevPanelError::Security(format!(
+                "Refusing to terminate protected system process '{name}'."
+            )));
+        }
+    }
     let sig = if force {
         Signal::SIGKILL
     } else {

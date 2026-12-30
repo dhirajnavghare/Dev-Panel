@@ -21,6 +21,7 @@ pub const DEFAULT_EXCLUDED_BUNDLES: &[&str] = &[
     "com.bitwarden.desktop",
     "org.keepassxc.keepassxc",
     "com.apple.keychainaccess",
+    "com.apple.Passwords",
     "com.dashlane.dashlanephonefinal",
     "com.lastpass.LastPass",
     "in.sinew.Enpass-Desktop",
@@ -161,10 +162,18 @@ impl ClipboardStore {
         }
         self.last_captured_hash = Some(hash);
 
-        // If identical unpinned item exists, promote it instead of duplicating.
+        // If identical unpinned item exists, promote it and refresh expiration TTL.
         if let Some(pos) = self.items.iter().position(|i| i.content == content) {
             let mut item = self.items.remove(pos);
-            item.created_at = Utc::now();
+            let now = Utc::now();
+            item.created_at = now;
+            if !item.pinned {
+                item.expires_at = if self.settings.retention_hours == 0 {
+                    None
+                } else {
+                    Some(now + Duration::hours(self.settings.retention_hours as i64))
+                };
+            }
             self.items.insert(0, item);
             return true;
         }
@@ -228,7 +237,12 @@ impl ClipboardStore {
     }
 
     pub fn delete(&mut self, id: &str) {
-        self.items.retain(|i| i.id != id);
+        if let Some(pos) = self.items.iter().position(|i| i.id == id) {
+            let removed = self.items.remove(pos);
+            if self.last_captured_hash.as_deref() == Some(sha2_short(&removed.content).as_str()) {
+                self.last_captured_hash = None;
+            }
+        }
     }
 
     pub fn clear_unpinned(&mut self) {
@@ -248,11 +262,11 @@ impl ClipboardStore {
             .retain(|i| i.pinned || i.expires_at.is_none_or(|exp| exp > now));
         let max = self.settings.max_items.max(10);
         if self.items.len() > max {
-            // Keep all pinned items and trim oldest unpinned items first.
+            // Keep all pinned items and always preserve at least 10 recent unpinned slots.
             let mut kept = Vec::with_capacity(max);
             let mut unpinned_count = 0usize;
             let pinned_count = self.items.iter().filter(|i| i.pinned).count();
-            let unpinned_budget = max.saturating_sub(pinned_count);
+            let unpinned_budget = max.saturating_sub(pinned_count).max(10);
             for item in self.items.drain(..) {
                 if item.pinned {
                     kept.push(item);
@@ -390,5 +404,20 @@ mod tests {
         store.record_capture("hello".into(), ClipboardItemKind::Text, None);
         store.save_if_opted_in(&file).unwrap();
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn excludes_apple_passwords_and_allows_recapture_after_delete() {
+        let mut store = ClipboardStore::new(ClipboardSettings::default());
+        assert!(!store.record_capture(
+            "secret-pass".into(),
+            ClipboardItemKind::Text,
+            Some("com.apple.Passwords".into()),
+        ));
+        assert!(store.record_capture("reusable text".into(), ClipboardItemKind::Text, None));
+        let id = store.items[0].id.clone();
+        store.delete(&id);
+        assert!(store.record_capture("reusable text".into(), ClipboardItemKind::Text, None));
+        assert_eq!(store.items.len(), 1);
     }
 }

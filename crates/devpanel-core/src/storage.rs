@@ -205,10 +205,15 @@ pub fn scan_storage(root: &Path, max_depth: usize, cancel: &Arc<AtomicBool>) -> 
     dev_caches.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
     report.dev_caches = dev_caches;
 
-    // Empty directories.
+    // Empty directories (verify directly via read_dir so dirs at max_depth are never falsely reported empty).
     let mut empty: Vec<PathBuf> = all_dirs
         .into_iter()
         .filter(|d| !non_empty_dirs.contains(d))
+        .filter(|d| {
+            fs::read_dir(d)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false)
+        })
         .collect();
     empty.truncate(50);
     report.empty_dirs = empty;
@@ -354,6 +359,18 @@ pub fn trash_cleanup_paths(paths: &[PathBuf], confirmed: bool) -> Result<usize> 
         ));
     }
     let home = directories::BaseDirs::new().map(|b| b.home_dir().to_owned());
+    let protected_roots: &[&str] = &[
+        "/System",
+        "/Library",
+        "/Applications",
+        "/Users",
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/etc",
+        "/var",
+        "/private",
+    ];
     for p in paths {
         let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
         if canon.parent().is_none() {
@@ -361,12 +378,31 @@ pub fn trash_cleanup_paths(paths: &[PathBuf], confirmed: bool) -> Result<usize> 
                 "Refusing to move filesystem root to Trash.".into(),
             ));
         }
-        if let Some(ref h) = home
-            && canon == h.canonicalize().unwrap_or_else(|_| h.clone())
-        {
-            return Err(DevPanelError::Security(
-                "Refusing to move your home directory to Trash.".into(),
-            ));
+        if protected_roots.iter().any(|r| canon == Path::new(r)) {
+            return Err(DevPanelError::Security(format!(
+                "Refusing to move protected system path '{}' to Trash.",
+                canon.display()
+            )));
+        }
+        if let Some(ref h) = home {
+            let canon_home = h.canonicalize().unwrap_or_else(|_| h.clone());
+            let protected_home = [
+                canon_home.clone(),
+                canon_home.join("Library"),
+                canon_home.join("Documents"),
+                canon_home.join("Desktop"),
+                canon_home.join("Downloads"),
+                canon_home.join("Developer"),
+                canon_home.join("Pictures"),
+                canon_home.join("Music"),
+                canon_home.join("Movies"),
+            ];
+            if protected_home.contains(&canon) {
+                return Err(DevPanelError::Security(format!(
+                    "Refusing to move protected user directory '{}' to Trash.",
+                    canon.display()
+                )));
+            }
         }
     }
     let mut count = 0usize;
@@ -400,5 +436,19 @@ mod tests {
         assert!(rep.dev_caches.iter().any(|c| c.category == "node_modules"));
         assert!(!rep.treemap.is_empty());
         assert!(trash_cleanup_paths(&[PathBuf::from("/")], true).is_err());
+        assert!(trash_cleanup_paths(&[PathBuf::from("/System")], true).is_err());
+        if let Some(base) = directories::BaseDirs::new() {
+            assert!(trash_cleanup_paths(&[base.home_dir().join("Documents")], true).is_err());
+            assert!(trash_cleanup_paths(&[base.home_dir().join("Developer")], true).is_err());
+        }
+
+        // Non-empty directory deeper than max_depth must NOT be reported as empty.
+        let deep_parent = tmp.path().join("d1");
+        let deep_child = deep_parent.join("d2/d3");
+        fs::create_dir_all(&deep_child).unwrap();
+        fs::write(deep_child.join("keep.txt"), b"x").unwrap();
+        let shallow = scan_storage(tmp.path(), 1, &cancel);
+        assert!(!shallow.empty_dirs.contains(&deep_parent));
+        assert!(!shallow.empty_dirs.contains(&deep_parent.join("d2")));
     }
 }

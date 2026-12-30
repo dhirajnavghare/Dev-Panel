@@ -481,8 +481,9 @@ pub fn render_environment(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                                     );
                                     if ui.small_button("Reveal").clicked()
                                         && let Some(par) = exe.parent()
+                                        && let Err(e) = reveal_in_finder(par)
                                     {
-                                        let _ = reveal_in_finder(par);
+                                        app.push_toast(format!("Reveal failed: {e}"), true);
                                     }
                                 });
                             } else {
@@ -599,8 +600,13 @@ pub fn render_environment(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                 });
                 if app.monitor_state.show_shell_preview {
                     subtle_panel(p).show(ui, |ui| {
+                        let preview_txt = app
+                            .monitor_state
+                            .env_overrides
+                            .preview_shell_block()
+                            .unwrap_or_else(|e| format!("Invalid override: {e}"));
                         ui.label(
-                            RichText::new(app.monitor_state.env_overrides.preview_shell_block())
+                            RichText::new(preview_txt)
                                 .monospace()
                                 .size(TEXT_MONO),
                         );
@@ -726,12 +732,16 @@ pub fn render_environment(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
     }
 }
 
-fn save_env_overrides(app: &DevPanelApp) {
-    if let Some(ref snap) = app.snap {
-        let _ = app
-            .monitor_state
+fn save_env_overrides(app: &mut DevPanelApp) {
+    let err = app.snap.as_ref().and_then(|snap| {
+        app.monitor_state
             .env_overrides
-            .save(&snap.paths.env_overrides_file);
+            .save(&snap.paths.env_overrides_file)
+            .err()
+            .map(|e| e.to_string())
+    });
+    if let Some(e) = err {
+        app.push_toast(format!("Failed to save environment overrides: {e}"), true);
     }
 }
 
@@ -957,8 +967,10 @@ pub fn render_storage(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                                     app.monitor_state.confirm_trash_cache =
                                         Some(vec![dc.path.clone()]);
                                 }
-                                if ui.small_button("Reveal").clicked() {
-                                    let _ = reveal_in_finder(&dc.path);
+                                if ui.small_button("Reveal").clicked()
+                                    && let Err(e) = reveal_in_finder(&dc.path)
+                                {
+                                    app.push_toast(format!("Reveal failed: {e}"), true);
                                 }
                             });
                         });
@@ -981,8 +993,10 @@ pub fn render_storage(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                                 .monospace()
                                 .size(TEXT_CAPTION),
                         );
-                        if ui.small_button("Reveal").clicked() {
-                            let _ = reveal_in_finder(&f.path);
+                        if ui.small_button("Reveal").clicked()
+                            && let Err(e) = reveal_in_finder(&f.path)
+                        {
+                            app.push_toast(format!("Reveal failed: {e}"), true);
                         }
                     });
                 }

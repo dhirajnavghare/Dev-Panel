@@ -216,8 +216,16 @@ impl RuntimeInventory {
             }
         }
 
-        node.sort_by(|a, b| b.version.cmp(&a.version).then(a.id.cmp(&b.id)));
-        java.sort_by(|a, b| b.version.cmp(&a.version).then(a.id.cmp(&b.id)));
+        node.sort_by(|a, b| {
+            version_tuple(&b.version)
+                .cmp(&version_tuple(&a.version))
+                .then(a.id.cmp(&b.id))
+        });
+        java.sort_by(|a, b| {
+            version_tuple(&b.version)
+                .cmp(&version_tuple(&a.version))
+                .then(a.id.cmp(&b.id))
+        });
 
         Self { node, java }
     }
@@ -322,14 +330,26 @@ fn find_matching<'a>(
     requested: &str,
 ) -> Option<&'a RuntimeInstallation> {
     let needle = requested.trim().trim_start_matches('v');
+    if needle.is_empty() {
+        return None;
+    }
+    let dotted = format!("{needle}.");
     installs
         .iter()
         .find(|i| i.id == requested || i.version == needle)
-        .or_else(|| {
-            installs
-                .iter()
-                .find(|i| i.version.starts_with(needle) || i.label.contains(needle))
-        })
+        .or_else(|| installs.iter().find(|i| i.version.starts_with(&dotted)))
+}
+
+fn version_tuple(v: &str) -> (u32, u32, u32) {
+    let mut parts = v
+        .trim_start_matches('v')
+        .split(['.', '-', '_'])
+        .filter_map(|p| p.parse::<u32>().ok());
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
 }
 
 fn scan_version_subdirs(
@@ -483,4 +503,30 @@ fn push_unique(list: &mut Vec<RuntimeInstallation>, item: RuntimeInstallation) {
         return;
     }
     list.push(item);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_matching_uses_dot_boundary_not_substring() {
+        let make = |ver: &str| RuntimeInstallation {
+            id: format!("node-{ver}"),
+            kind: RuntimeKind::Node,
+            version: ver.into(),
+            manager: RuntimeManagerKind::Homebrew,
+            home_dir: PathBuf::from(format!("/opt/{ver}")),
+            bin_dir: PathBuf::from(format!("/opt/{ver}/bin")),
+            executable: PathBuf::from(format!("/opt/{ver}/bin/node")),
+            label: format!("Node {ver}"),
+        };
+        let installs = vec![make("20.11.0"), make("22.1.0")];
+        assert!(find_matching(&installs, "2").is_none());
+        assert_eq!(
+            find_matching(&installs, "20").map(|i| i.version.as_str()),
+            Some("20.11.0")
+        );
+        assert!(version_tuple("20.11.0") > version_tuple("9.9.9"));
+    }
 }

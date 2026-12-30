@@ -116,6 +116,10 @@ impl FileExplorerState {
     }
 
     pub fn refresh(&mut self) {
+        if let Some(c) = self.search_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.search_rx = None;
         self.opts.ext_filter = (!self.ext_filter_input.trim().is_empty())
             .then(|| self.ext_filter_input.trim().to_string());
         let dir = self.current_dir();
@@ -131,33 +135,61 @@ impl FileExplorerState {
         }
         if self.dual_pane {
             let sdir = self.secondary_tab.current_dir.clone();
-            if let Ok(list) = list_dir(&sdir, &self.opts) {
-                self.secondary_entries = list;
+            match list_dir(&sdir, &self.opts) {
+                Ok(list) => {
+                    self.secondary_entries = list;
+                }
+                Err(e) => {
+                    self.secondary_entries.clear();
+                    if self.last_error.is_none() {
+                        self.last_error = Some(format!("Secondary pane: {e}"));
+                    }
+                }
             }
         }
         self.dirty = false;
     }
 
     fn poll_async(&mut self) {
-        if let Some(ref rx) = self.search_rx
-            && let Ok(res) = rx.try_recv()
-        {
-            self.entries = res;
-            self.search_rx = None;
-            self.search_cancel = None;
+        if let Some(ref rx) = self.search_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.entries = res;
+                    self.search_rx = None;
+                    self.search_cancel = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.search_rx = None;
+                    self.search_cancel = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
-        if let Some(ref rx) = self.size_rx
-            && let Ok((path, bytes, files)) = rx.try_recv()
-        {
-            self.folder_sizes.insert(path, (bytes, files));
-            self.size_rx = None;
-            self.size_cancel = None;
+        if let Some(ref rx) = self.size_rx {
+            match rx.try_recv() {
+                Ok((path, bytes, files)) => {
+                    self.folder_sizes.insert(path, (bytes, files));
+                    self.size_rx = None;
+                    self.size_cancel = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.size_rx = None;
+                    self.size_cancel = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
-        if let Some(ref rx) = self.open_with_rx
-            && let Ok(apps) = rx.try_recv()
-        {
-            self.open_with_apps = apps;
-            self.open_with_rx = None;
+        if let Some(ref rx) = self.open_with_rx {
+            match rx.try_recv() {
+                Ok(apps) => {
+                    self.open_with_apps = apps;
+                    self.open_with_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.open_with_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
     }
 
@@ -246,13 +278,16 @@ pub fn render_file_explorer(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
         if let Some(i) = close_idx {
             app.explorer.tabs.remove(i);
             app.explorer.active_tab = app.explorer.active_tab.min(app.explorer.tabs.len() - 1);
+            app.explorer.path_input = app.explorer.current_dir().to_string_lossy().into_owned();
             app.explorer.dirty = true;
         }
         if icon_button(ui, p, Icon::Plus, "New Explorer tab", None).clicked() {
             let dir = app.explorer.current_dir();
             let id = format!("tab-{}", uuid::Uuid::new_v4().simple());
-            app.explorer.tabs.push(ExplorerTab::new(id, dir));
+            app.explorer.tabs.push(ExplorerTab::new(id, dir.clone()));
             app.explorer.active_tab = app.explorer.tabs.len() - 1;
+            app.explorer.path_input = dir.to_string_lossy().into_owned();
+            app.explorer.dirty = true;
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if secondary_button(
