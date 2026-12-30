@@ -45,10 +45,299 @@ pub struct StackWorkbenchInfo {
     pub badges: Vec<WorkbenchBadge>,
     pub default_port: Option<u16>,
     pub health_url: Option<String>,
+    #[serde(default)]
+    pub docs_url: Option<String>,
     pub notes: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
     pub workspace_count: usize,
     pub is_docker_compose: bool,
     pub recommended_action_names: Vec<String>,
+}
+
+/// Official Spring Boot server and Actuator management configuration parsed from
+/// `application.properties`, `application.yml`, or `application.yaml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpringConfig {
+    pub server_port: Option<u16>,
+    pub context_path: String,
+    pub management_port: Option<u16>,
+    pub management_base_path: Option<String>,
+    pub active_profiles: Option<String>,
+}
+
+impl SpringConfig {
+    /// Computes the exact Actuator health URL per official Spring Boot docs:
+    /// when `management.server.port` differs from `server.port`, the separate
+    /// management server does NOT inherit `server.servlet.context-path`.
+    pub fn actuator_health_url(&self) -> String {
+        let base_port = self.server_port.unwrap_or(8080);
+        let mgmt_base = self
+            .management_base_path
+            .as_deref()
+            .unwrap_or("/actuator")
+            .trim_end_matches('/');
+        let mgmt_base = if mgmt_base.is_empty() { "" } else { mgmt_base };
+        if let Some(mp) = self.management_port
+            && mp != base_port
+        {
+            format!("http://127.0.0.1:{mp}{mgmt_base}/health")
+        } else {
+            let ctx = normalize_path_prefix(&self.context_path);
+            format!("http://127.0.0.1:{base_port}{ctx}{mgmt_base}/health")
+        }
+    }
+
+    /// Computes Swagger UI URL respecting `server.servlet.context-path`.
+    pub fn swagger_ui_url(&self) -> String {
+        let port = self.server_port.unwrap_or(8080);
+        let ctx = normalize_path_prefix(&self.context_path);
+        format!("http://127.0.0.1:{port}{ctx}/swagger-ui/index.html")
+    }
+}
+
+fn normalize_path_prefix(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" {
+        String::new()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+/// Parses `application.properties`, `application.yml`, and `application.yaml` properly
+/// (avoiding naive regex collisions with `spring.datasource.port` or `spring.redis.port`).
+pub fn parse_spring_config(dir: &Path) -> SpringConfig {
+    let mut cfg = SpringConfig::default();
+    let res = dir.join("src/main/resources");
+    for file in [
+        "application.properties",
+        "application.yml",
+        "application.yaml",
+    ] {
+        let path = res.join(file);
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if file.ends_with(".properties") {
+            for line in text.lines() {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with('#') || t.starts_with('!') {
+                    continue;
+                }
+                let Some((k, v)) = t.split_once('=').or_else(|| t.split_once(':')) else {
+                    continue;
+                };
+                let key = k.trim();
+                let val = v.trim();
+                match key {
+                    "server.port" => {
+                        cfg.server_port = parse_u16_or_env_default(val);
+                    }
+                    "server.servlet.context-path" => {
+                        cfg.context_path = val.to_string();
+                    }
+                    "management.server.port" => {
+                        cfg.management_port = parse_u16_or_env_default(val);
+                    }
+                    "management.endpoints.web.base-path" => {
+                        cfg.management_base_path = Some(normalize_path_prefix(val));
+                    }
+                    "spring.profiles.active" => {
+                        cfg.active_profiles = Some(val.to_string());
+                    }
+                    _ => {}
+                }
+            }
+        } else if let Ok(yaml) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text) {
+            if let Some(p) = yaml
+                .get("server")
+                .and_then(|s| s.get("port"))
+                .and_then(yaml_port)
+            {
+                cfg.server_port = Some(p);
+            }
+            if let Some(ctx) = yaml
+                .get("server")
+                .and_then(|s| s.get("servlet"))
+                .and_then(|s| s.get("context-path"))
+                .and_then(|v| v.as_str())
+            {
+                cfg.context_path = ctx.to_string();
+            }
+            if let Some(mp) = yaml
+                .get("management")
+                .and_then(|m| m.get("server"))
+                .and_then(|s| s.get("port"))
+                .and_then(yaml_port)
+            {
+                cfg.management_port = Some(mp);
+            }
+            if let Some(bp) = yaml
+                .get("management")
+                .and_then(|m| m.get("endpoints"))
+                .and_then(|e| e.get("web"))
+                .and_then(|w| w.get("base-path"))
+                .and_then(|v| v.as_str())
+            {
+                cfg.management_base_path = Some(normalize_path_prefix(bp));
+            }
+            if let Some(prof) = yaml
+                .get("spring")
+                .and_then(|s| s.get("profiles"))
+                .and_then(|p| p.get("active"))
+                .and_then(|v| v.as_str())
+            {
+                cfg.active_profiles = Some(prof.to_string());
+            }
+        }
+    }
+    cfg
+}
+
+fn yaml_port(v: &serde_yaml_ng::Value) -> Option<u16> {
+    v.as_u64()
+        .and_then(|n| u16::try_from(n).ok())
+        .or_else(|| v.as_str().and_then(parse_u16_or_env_default))
+}
+
+fn parse_u16_or_env_default(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim().trim_matches(['"', '\'']);
+    if let Ok(p) = trimmed.parse::<u16>() {
+        return Some(p);
+    }
+    // Support `${SERVER_PORT:8080}` or `${APP_PORT:-8080}` syntax.
+    if let Some(inner) = trimmed.strip_prefix("${").and_then(|s| s.strip_suffix('}'))
+        && let Some((_, def)) = inner.split_once(":-").or_else(|| inner.split_once(':'))
+    {
+        return def.trim().parse::<u16>().ok();
+    }
+    None
+}
+
+/// Parses every quoted subproject name inside Gradle Groovy or Kotlin DSL `include(...)` calls,
+/// including multi-argument `include("app", "core", "api")` and multiline blocks.
+pub fn parse_gradle_includes(settings_text: &str) -> Vec<String> {
+    static RE_CALL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)\binclude\s*(?:\(([^)]*)\)|([^\r\n;]+))").expect("valid")
+    });
+    static RE_STR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"["']([^"']+)["']"#).expect("valid"));
+    let mut out = Vec::new();
+    for cap in RE_CALL.captures_iter(settings_text) {
+        let args = cap
+            .get(1)
+            .or_else(|| cap.get(2))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        for s in RE_STR.captures_iter(args) {
+            let name = s[1].trim().trim_start_matches(':');
+            if !name.is_empty() && !name.contains("..") && !out.contains(&name.to_string()) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Safely expands Cargo `[workspace].members`, including single-segment trailing `/*` globs
+/// such as `crates/*` while rejecting traversal (`..`) and absolute paths.
+pub fn expand_rust_workspace_members(root: &Path, members: &[String]) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    for raw in members {
+        let pat = raw.trim().trim_end_matches('/');
+        if pat.is_empty() || pat.contains("..") || pat.starts_with('/') {
+            continue;
+        }
+        if let Some(prefix) = pat.strip_suffix("/*") {
+            let base = root.join(prefix);
+            if !base.is_dir() {
+                continue;
+            }
+            if let Ok(entries) = fs::read_dir(&base) {
+                let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+                paths.sort();
+                for p in paths {
+                    if p.is_dir() && p.join("Cargo.toml").is_file() && !dirs.contains(&p) {
+                        dirs.push(p);
+                    }
+                }
+            }
+        } else if !pat.contains('*') {
+            let p = root.join(pat);
+            if p.is_dir() && p.join("Cargo.toml").is_file() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    dirs
+}
+
+/// Parses a Docker Compose host port in short string, env-default (`${PORT:-8080}:80`), or long map form.
+pub fn parse_compose_host_port(val: &serde_yaml_ng::Value) -> Option<u16> {
+    if let Some(s) = val.as_str() {
+        let trimmed = s.split('/').next().unwrap_or(s);
+        // Handle `${APP_PORT:-8080}:80` safely without splitting inside `${...}`.
+        let host_part = if let Some(rest) = trimmed.strip_prefix("${") {
+            if let Some(close) = rest.find('}') {
+                &trimmed[..close + 3]
+            } else {
+                return None;
+            }
+        } else {
+            let parts: Vec<&str> = trimmed.split(':').collect();
+            match parts.len() {
+                1 => parts[0],
+                2 => parts[0],
+                3 => parts[1],
+                _ => return None,
+            }
+        };
+        parse_u16_or_env_default(host_part)
+    } else if let Some(map) = val.as_mapping() {
+        map.get("published").and_then(yaml_port)
+    } else {
+        None
+    }
+}
+
+/// Reads `server.port` from `vite.config.{ts,js,mjs,mts,cjs}` without executing JS.
+pub fn detect_vite_config_port(dir: &Path) -> Option<u16> {
+    static RE_SERVER_PORT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)server\s*:\s*\{[^}]{0,400}?\bport\s*:\s*(\d{2,5})").expect("valid")
+    });
+    for file in [
+        "vite.config.ts",
+        "vite.config.js",
+        "vite.config.mjs",
+        "vite.config.mts",
+        "vite.config.cjs",
+    ] {
+        if let Ok(text) = fs::read_to_string(dir.join(file))
+            && let Some(c) = RE_SERVER_PORT.captures(&text)
+            && let Ok(p) = c[1].parse::<u16>()
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Reads `REVERB_SERVER_PORT` from Laravel's `.env` if present (official default: 8080).
+pub fn detect_reverb_port(root: &Path) -> u16 {
+    if let Ok(env_raw) = fs::read_to_string(root.join(".env")) {
+        for line in env_raw.lines() {
+            let t = line.trim();
+            if let Some(val) = t.strip_prefix("REVERB_SERVER_PORT=")
+                && let Ok(p) = val.trim().trim_matches(['"', '\'']).parse::<u16>()
+            {
+                return p;
+            }
+        }
+    }
+    8080
 }
 
 /// Live local and network HTTP URLs extracted from running framework logs.
@@ -232,9 +521,11 @@ pub fn inspect_project_workbenches(
             badges,
             default_port: port,
             health_url: None,
+            docs_url: None,
             notes: vec![
                 "Configure a port on the service to enable QR sharing and Open Browser.".into(),
             ],
+            warnings: Vec::new(),
             workspace_count: services.len(),
             is_docker_compose: false,
             recommended_action_names: Vec::new(),
@@ -298,12 +589,41 @@ fn inspect_node_web_workbench(
     let has_vitest = find_dep("vitest").is_some();
     let has_jest = find_dep("jest").is_some();
     let has_playwright = find_dep("@playwright/test").is_some();
+    let has_biome = find_dep("@biomejs/biome").is_some() || root.join("biome.json").is_file();
+    let has_turbo = root.join("turbo.json").is_file();
+    let has_nx = root.join("nx.json").is_file();
+    let engines_node = json
+        .get("engines")
+        .and_then(|e| e.get("node"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let package_manager_field = json
+        .get("packageManager")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
 
     let is_next = next_ver.is_some();
+    let next_major = next_ver.as_deref().and_then(parse_semver_major);
     let is_vite = vite_ver.is_some() || has_vite_cfg;
     let has_app_router = is_next && (root.join("app").is_dir() || root.join("src/app").is_dir());
     let has_pages_router =
         is_next && (root.join("pages").is_dir() || root.join("src/pages").is_dir());
+    let has_allowed_dev_origins = is_next
+        && [
+            "next.config.js",
+            "next.config.mjs",
+            "next.config.ts",
+            "next.config.cjs",
+        ]
+        .iter()
+        .any(|f| fs::read_to_string(root.join(f)).is_ok_and(|t| t.contains("allowedDevOrigins")));
+    let uses_removed_next_lint = is_next
+        && next_major.is_some_and(|m| m >= 15)
+        && json
+            .get("scripts")
+            .and_then(|s| s.get("lint"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.contains("next lint"));
 
     let workspace_pkgs = count_node_workspace_packages(root, &json);
 
@@ -379,6 +699,23 @@ fn inspect_node_web_workbench(
     if has_playwright {
         badges.push(WorkbenchBadge::new("Playwright", BadgeTone::Muted));
     }
+    if has_biome {
+        badges.push(WorkbenchBadge::new("Biome", BadgeTone::Muted));
+    }
+    if has_turbo {
+        badges.push(WorkbenchBadge::new("Turborepo", BadgeTone::Muted));
+    } else if has_nx {
+        badges.push(WorkbenchBadge::new("Nx", BadgeTone::Muted));
+    }
+    if let Some(ref eng) = engines_node {
+        badges.push(WorkbenchBadge::new(format!("node {eng}"), BadgeTone::Muted));
+    }
+    if let Some(ref pmf) = package_manager_field {
+        badges.push(WorkbenchBadge::new(
+            format!("Corepack: {pmf}"),
+            BadgeTone::Muted,
+        ));
+    }
     if workspace_pkgs > 1 {
         badges.push(WorkbenchBadge::new(
             format!("Monorepo ({workspace_pkgs} pkgs)"),
@@ -400,7 +737,7 @@ fn inspect_node_web_workbench(
     .or(if is_next {
         Some(3000)
     } else if is_vite {
-        Some(5173)
+        detect_vite_config_port(root).or(Some(5173))
     } else {
         None
     });
@@ -438,15 +775,35 @@ fn inspect_node_web_workbench(
     if is_next {
         recommended.push("Next Typegen".to_string());
     }
+    if has_biome {
+        recommended.push("Biome Check".to_string());
+    }
 
     let mut notes = Vec::new();
+    let mut warnings = Vec::new();
     if is_next {
         notes.push(
             "Use 'Expose LAN QR' to bind Next.js with `-H 0.0.0.0` for phone testing.".into(),
         );
+        if next_major.is_some_and(|m| m >= 16) {
+            notes.push(
+                "Next.js 16 uses Turbopack by default (`--webpack` fallback supported).".into(),
+            );
+        }
+        if next_major.is_some_and(|m| m >= 15) && !has_allowed_dev_origins {
+            warnings.push(
+                "Next.js 15/16: add your LAN IP to `allowedDevOrigins` in next.config.* if phone HMR requests are blocked.".into(),
+            );
+        }
+        if uses_removed_next_lint {
+            warnings.push(
+                "`next lint` is deprecated in Next.js 15.5 and removed in 16 — migrate the lint script to ESLint CLI (`eslint .`) or Biome.".into(),
+            );
+        }
     } else if is_vite {
-        notes
-            .push("Use 'Expose LAN QR' to pass `--host 0.0.0.0` to Vite for phone testing.".into());
+        notes.push(
+            "Use 'Expose LAN QR' to pass `--host 0.0.0.0` to Vite (add `--strictPort` to prevent port drift).".into(),
+        );
     }
     if workspace_pkgs > 1 {
         notes.push(format!(
@@ -463,7 +820,9 @@ fn inspect_node_web_workbench(
         badges,
         default_port,
         health_url: None,
+        docs_url: None,
         notes,
+        warnings,
         workspace_count: workspace_pkgs,
         is_docker_compose: false,
         recommended_action_names: recommended,
@@ -548,12 +907,28 @@ fn inspect_php_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Stac
     };
 
     let php_ver = find_req("php");
+    let platform_php = composer_json
+        .as_ref()
+        .and_then(|j| j.get("config"))
+        .and_then(|c| c.get("platform"))
+        .and_then(|p| p.get("php"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let has_composer_dev = composer_json
+        .as_ref()
+        .and_then(|j| j.get("scripts"))
+        .and_then(|s| s.get("dev"))
+        .is_some();
     let laravel_ver = find_req("laravel/framework");
     let has_horizon = find_req("laravel/horizon").is_some();
+    let has_reverb = find_req("laravel/reverb").is_some();
+    let has_pail = find_req("laravel/pail").is_some();
+    let has_pulse = find_req("laravel/pulse").is_some();
     let has_pest = find_req("pestphp/pest").is_some();
     let has_phpunit = find_req("phpunit/phpunit").is_some();
     let has_pint = find_req("laravel/pint").is_some();
-    let has_phpstan = find_req("phpstan/phpstan").is_some();
+    let has_phpstan =
+        find_req("phpstan/phpstan").is_some() || find_req("larastan/larastan").is_some();
     let has_sail = find_req("laravel/sail").is_some();
     let has_vite = ["vite.config.js", "vite.config.ts"]
         .iter()
@@ -585,10 +960,29 @@ fn inspect_php_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Stac
     if let Some(ref pv) = php_ver {
         badges.push(WorkbenchBadge::new(format!("PHP {pv}"), BadgeTone::Info));
     }
+    if let Some(ref pp) = platform_php {
+        badges.push(WorkbenchBadge::new(
+            format!("platform {pp}"),
+            BadgeTone::Muted,
+        ));
+    }
     if has_horizon {
         badges.push(WorkbenchBadge::new("Horizon", BadgeTone::Info));
     } else if is_laravel {
         badges.push(WorkbenchBadge::new("Queue Worker", BadgeTone::Muted));
+    }
+    if has_reverb {
+        let rport = detect_reverb_port(root);
+        badges.push(WorkbenchBadge::new(
+            format!("Reverb :{rport}"),
+            BadgeTone::Ok,
+        ));
+    }
+    if has_pail {
+        badges.push(WorkbenchBadge::new("Pail", BadgeTone::Muted));
+    }
+    if has_pulse {
+        badges.push(WorkbenchBadge::new("Pulse", BadgeTone::Muted));
     }
     if has_vite {
         badges.push(WorkbenchBadge::new("Vite", BadgeTone::Muted));
@@ -614,14 +1008,16 @@ fn inspect_php_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Stac
         badges.push(WorkbenchBadge::new(format!(":{p}"), BadgeTone::Info));
     }
 
+    static RE_HEALTH_ROUTE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"health\s*:\s*['"]([^'"]+)['"]"#).expect("valid"));
     let health_url = if is_laravel {
-        let has_up_route = fs::read_to_string(root.join("bootstrap/app.php"))
-            .is_ok_and(|t| t.contains("health: '/up'") || t.contains("health: \"/up\""));
-        if has_up_route {
-            default_port.map(|p| format!("http://127.0.0.1:{p}/up"))
-        } else {
-            None
-        }
+        fs::read_to_string(root.join("bootstrap/app.php"))
+            .ok()
+            .and_then(|t| RE_HEALTH_ROUTE.captures(&t).map(|c| c[1].to_string()))
+            .and_then(|route| {
+                default_port
+                    .map(|p| format!("http://127.0.0.1:{p}{}", normalize_path_prefix(&route)))
+            })
     } else {
         None
     };
@@ -637,19 +1033,33 @@ fn inspect_php_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Stac
             "Config Clear".into(),
             "Cache Clear".into(),
         ]);
+        if has_composer_dev {
+            recommended.push("Composer Dev".into());
+        }
+        if has_horizon {
+            recommended.push("Horizon Status".into());
+        }
+        if has_pail {
+            recommended.push("Laravel Pail".into());
+        }
         if has_pint {
             recommended.push("Pint Check".into());
         }
         if composer_json.is_some() {
             recommended.push("Composer Validate".into());
+            recommended.push("Composer Audit".into());
         }
         notes.push("Use 'Expose LAN QR' to pass `--host=0.0.0.0` to `php artisan serve`.".into());
-        if health_url.is_some() {
-            notes.push("Laravel `/up` health endpoint detected in bootstrap/app.php.".into());
+        notes.push(
+            "Tip: set `PHP_CLI_SERVER_WORKERS=4` in service env so concurrent AJAX requests don't block on macOS.".into(),
+        );
+        if let Some(ref hu) = health_url {
+            notes.push(format!("Laravel health endpoint detected at {hu}."));
         }
     } else {
         if composer_json.is_some() {
             recommended.push("Composer Validate".into());
+            recommended.push("Composer Audit".into());
         }
         if has_phpunit {
             recommended.push("PHPUnit Test".into());
@@ -673,14 +1083,16 @@ fn inspect_php_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Stac
             "PHP Dev Workbench".into()
         },
         subtitle: if is_laravel {
-            "Serve URL, LAN QR, queue/Horizon status, Artisan actions & health".into()
+            "Serve URL, LAN QR, Reverb/Horizon/Queue, Pail, Artisan actions & health".into()
         } else {
-            "Built-in PHP server URL, LAN QR, Composer & checks".into()
+            "Built-in PHP server URL, LAN QR, Composer audit & checks".into()
         },
         badges,
         default_port,
         health_url,
+        docs_url: None,
         notes,
+        warnings: Vec::new(),
         workspace_count: 1,
         is_docker_compose: false,
         recommended_action_names: recommended,
@@ -711,6 +1123,8 @@ fn inspect_java_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Sta
     let is_spring =
         combined.contains("spring-boot") || combined.contains("org.springframework.boot");
     let has_actuator = combined.contains("spring-boot-starter-actuator");
+    let has_devtools = combined.contains("spring-boot-devtools");
+    let has_springdoc = combined.contains("springdoc-openapi");
     let has_jpa = combined.contains("spring-boot-starter-data-jpa");
     let has_security = combined.contains("spring-boot-starter-security");
     let has_web = combined.contains("spring-boot-starter-web");
@@ -721,27 +1135,38 @@ fn inspect_java_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Sta
     };
 
     static RE_JAVA_VER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:<java\.version>\s*([0-9.]+)\s*</java\.version>|sourceCompatibility\s*=\s*['\x22]?([0-9.]+)|JavaLanguageVersion\.of\(([0-9]+)\))")
+        Regex::new(r"(?i)(?:<java\.version>\s*([0-9.]+)\s*</java\.version>|<maven\.compiler\.release>\s*([0-9.]+)\s*</maven\.compiler\.release>|<maven\.compiler\.source>\s*([0-9.]+)\s*</maven\.compiler\.source>|sourceCompatibility\s*=\s*['\x22]?([0-9.]+)|JavaLanguageVersion\.of\(([0-9]+)\))")
             .expect("valid")
+    });
+    static RE_BOOT_PARENT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?s)<artifactId>spring-boot-starter-parent</artifactId>\s*<version>([^<]+)</version>",
+        )
+        .expect("valid")
     });
     static RE_MVN_MOD: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?s)<module>\s*([^<]+?)\s*</module>").expect("valid"));
-    static RE_GRADLE_INC: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"include\s*\(?["']([^"']+)["']"#).expect("valid"));
 
     let java_ver = RE_JAVA_VER
         .captures(&combined)
-        .and_then(|c| c.get(1).or(c.get(2)).or(c.get(3)))
+        .and_then(|c| (1..=5).find_map(|i| c.get(i)))
         .map(|m| m.as_str().to_string());
+    let boot_ver = RE_BOOT_PARENT
+        .captures(pom_raw.as_deref().unwrap_or(""))
+        .map(|c| c[1].trim().to_string());
 
     let module_count = if is_maven {
         RE_MVN_MOD
             .captures_iter(pom_raw.as_deref().unwrap_or(""))
             .count()
     } else {
-        RE_GRADLE_INC
-            .captures_iter(settings_raw.as_deref().unwrap_or(""))
-            .count()
+        parse_gradle_includes(settings_raw.as_deref().unwrap_or("")).len()
+    };
+
+    let spring_cfg = if is_spring {
+        parse_spring_config(root)
+    } else {
+        SpringConfig::default()
     };
 
     let build_stack = if is_maven {
@@ -760,7 +1185,12 @@ fn inspect_java_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Sta
     }
 
     let mut badges = Vec::new();
-    if is_spring {
+    if let Some(ref bv) = boot_ver {
+        badges.push(WorkbenchBadge::new(
+            format!("Spring Boot {bv}"),
+            BadgeTone::Accent,
+        ));
+    } else if is_spring {
         badges.push(WorkbenchBadge::new("Spring Boot", BadgeTone::Accent));
     }
     badges.push(WorkbenchBadge::new(
@@ -769,6 +1199,12 @@ fn inspect_java_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Sta
     ));
     if let Some(ref jv) = java_ver {
         badges.push(WorkbenchBadge::new(format!("Java {jv}"), BadgeTone::Info));
+    }
+    if let Some(ref prof) = spring_cfg.active_profiles {
+        badges.push(WorkbenchBadge::new(
+            format!("profile: {prof}"),
+            BadgeTone::Muted,
+        ));
     }
     if has_wrapper {
         badges.push(WorkbenchBadge::new(
@@ -784,6 +1220,12 @@ fn inspect_java_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Sta
     }
     if has_actuator {
         badges.push(WorkbenchBadge::new("Actuator", BadgeTone::Ok));
+    }
+    if has_springdoc {
+        badges.push(WorkbenchBadge::new("Swagger/OpenAPI", BadgeTone::Ok));
+    }
+    if has_devtools {
+        badges.push(WorkbenchBadge::new("DevTools", BadgeTone::Muted));
     }
     if has_web {
         badges.push(WorkbenchBadge::new("Web", BadgeTone::Muted));
@@ -803,13 +1245,23 @@ fn inspect_java_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Sta
             StackKind::JavaGradle,
         ],
     )
+    .or(spring_cfg.server_port)
     .or(if is_spring { Some(8080) } else { None });
     if let Some(p) = default_port {
         badges.push(WorkbenchBadge::new(format!(":{p}"), BadgeTone::Info));
     }
 
+    let mut effective_cfg = spring_cfg.clone();
+    if effective_cfg.server_port.is_none() {
+        effective_cfg.server_port = default_port;
+    }
     let health_url = if has_actuator {
-        default_port.map(|p| format!("http://127.0.0.1:{p}/actuator/health"))
+        Some(effective_cfg.actuator_health_url())
+    } else {
+        None
+    };
+    let docs_url = if has_springdoc {
+        Some(effective_cfg.swagger_ui_url())
     } else {
         None
     };
@@ -830,13 +1282,16 @@ fn inspect_java_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Sta
     };
 
     let mut notes = Vec::new();
-    if has_actuator {
-        notes.push(
-            "Spring Boot Actuator detected — click Health Check to inspect readiness.".into(),
-        );
+    if let Some(ref hu) = health_url {
+        notes.push(format!("Actuator health URL: {hu}"));
+    }
+    if let Some(ref du) = docs_url {
+        notes.push(format!("Springdoc Swagger UI: {du}"));
     }
     if is_spring {
-        notes.push("Use 'Expose LAN QR' to pass `--server.address=0.0.0.0` cleanly.".into());
+        notes.push(
+            "Use 'Expose LAN QR' to set `SERVER_ADDRESS=0.0.0.0` (official Spring Boot relaxed binding).".into(),
+        );
     }
 
     Some(StackWorkbenchInfo {
@@ -850,11 +1305,13 @@ fn inspect_java_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Sta
         } else {
             "Java (Gradle) Workbench".into()
         },
-        subtitle: "JVM build metadata, live server URL, Actuator health & build tasks".into(),
+        subtitle: "JVM build metadata, live server URL, Actuator health, Swagger UI & tasks".into(),
         badges,
         default_port,
         health_url,
+        docs_url,
         notes,
+        warnings: Vec::new(),
         workspace_count: module_count.max(1),
         is_docker_compose: false,
         recommended_action_names: recommended,
@@ -869,15 +1326,53 @@ fn inspect_rust_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Sta
         .get("package")
         .and_then(|p| p.get("edition"))
         .and_then(|v| v.as_str())
+        .or_else(|| {
+            parsed
+                .get("workspace")
+                .and_then(|w| w.get("package"))
+                .and_then(|p| p.get("edition"))
+                .and_then(|v| v.as_str())
+        })
         .map(str::to_string);
-    let member_count = parsed
+    let raw_members: Vec<String> = parsed
         .get("workspace")
         .and_then(|w| w.get("members"))
         .and_then(|m| m.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0);
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let expanded_members = expand_rust_workspace_members(root, &raw_members);
+    let member_count = expanded_members.len();
+
+    let toolchain_info = fs::read_to_string(root.join("rust-toolchain.toml"))
+        .ok()
+        .and_then(|t| t.parse::<toml::Table>().ok())
+        .and_then(|tbl| {
+            let tc = tbl.get("toolchain")?;
+            let channel = tc
+                .get("channel")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let has_wasm = tc
+                .get("targets")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| {
+                    a.iter()
+                        .any(|x| x.as_str() == Some("wasm32-unknown-unknown"))
+                });
+            Some((channel, has_wasm))
+        });
 
     let mut badges = vec![WorkbenchBadge::new("Rust Cargo", BadgeTone::Accent)];
+    if let Some((Some(ref ch), _)) = toolchain_info {
+        badges.push(WorkbenchBadge::new(format!("rust {ch}"), BadgeTone::Info));
+    }
+    if let Some((_, true)) = toolchain_info {
+        badges.push(WorkbenchBadge::new("wasm32", BadgeTone::Muted));
+    }
     if let Some(ref ed) = edition {
         badges.push(WorkbenchBadge::new(
             format!("edition {ed}"),
@@ -885,13 +1380,19 @@ fn inspect_rust_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Sta
         ));
     }
     if member_count > 0 {
-        badges.push(WorkbenchBadge::new(
-            format!("Workspace ({member_count} crates)"),
-            BadgeTone::Info,
-        ));
+        let label = if member_count == 1 {
+            "Workspace (1 crate)".to_string()
+        } else {
+            format!("Workspace ({member_count} crates)")
+        };
+        badges.push(WorkbenchBadge::new(label, BadgeTone::Info));
     }
     if root.join("Cargo.lock").is_file() {
         badges.push(WorkbenchBadge::new("Cargo.lock", BadgeTone::Muted));
+    }
+    let has_trunk = root.join("Trunk.toml").is_file();
+    if has_trunk {
+        badges.push(WorkbenchBadge::new("Trunk", BadgeTone::Ok));
     }
     let dep_haystack = raw.to_lowercase();
     for (needle, label, tone) in [
@@ -899,6 +1400,7 @@ fn inspect_rust_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Sta
         ("actix-web", "actix-web", BadgeTone::Ok),
         ("rocket", "Rocket", BadgeTone::Ok),
         ("warp", "warp", BadgeTone::Ok),
+        ("leptos", "Leptos", BadgeTone::Ok),
         ("tokio", "tokio", BadgeTone::Muted),
         ("eframe", "eframe/egui", BadgeTone::Info),
         ("tauri", "Tauri", BadgeTone::Info),
@@ -910,7 +1412,8 @@ fn inspect_rust_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Sta
 
     let default_port =
         find_port_for_stacks(services, &[StackKind::RustCargo, StackKind::RustCargoWatch])
-            .or_else(|| detect_rust_port(root));
+            .or_else(|| detect_rust_port(root))
+            .or(if has_trunk { Some(8080) } else { None });
     if let Some(p) = default_port {
         badges.push(WorkbenchBadge::new(format!(":{p}"), BadgeTone::Info));
     }
@@ -923,28 +1426,37 @@ fn inspect_rust_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Sta
         matched.push(StackKind::RustCargoWatch);
     }
 
+    let mut recommended = vec![
+        "Cargo Check".into(),
+        "Cargo Fmt Check".into(),
+        "Cargo Build Release".into(),
+        "Cargo Doc".into(),
+        "Cargo Tree".into(),
+    ];
+    if root.join(".config/nextest.toml").is_file() {
+        recommended.push("Cargo Nextest".into());
+    }
+
     Some(StackWorkbenchInfo {
         id: "rust".into(),
         primary_stack: StackKind::RustCargo,
         matched_stacks: matched,
         title: "Rust Cargo Workbench".into(),
-        subtitle: "Crate metadata, live listener URL, checks, Clippy, docs & release builds".into(),
+        subtitle: "Crate metadata, toolchain pin, live listener URL, Clippy, docs & release builds"
+            .into(),
         badges,
         default_port,
         health_url: None,
+        docs_url: None,
         notes: vec![if default_port.is_some() {
             "HTTP port detected — live logs update the URL and QR code automatically.".into()
         } else {
             "Set a port on your Cargo service to enable Open Browser & LAN QR sharing.".into()
         }],
+        warnings: Vec::new(),
         workspace_count: member_count.max(1),
         is_docker_compose: false,
-        recommended_action_names: vec![
-            "Cargo Check".into(),
-            "Cargo Fmt Check".into(),
-            "Cargo Build Release".into(),
-            "Cargo Doc".into(),
-        ],
+        recommended_action_names: recommended,
     })
 }
 
@@ -993,10 +1505,29 @@ fn inspect_docker_compose_workbench(
     let raw = fs::read_to_string(&compose_file).unwrap_or_default();
     let yaml: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(&raw).unwrap_or(serde_yaml_ng::Value::Null);
-    let svc_count = yaml
-        .get("services")
-        .and_then(|v| v.as_mapping())
-        .map(|m| m.len())
+    let project_name = yaml
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let svc_map = yaml.get("services").and_then(|v| v.as_mapping());
+    let svc_count = svc_map.map(|m| m.len()).unwrap_or(0);
+    let profiled_count = svc_map
+        .map(|m| {
+            m.values()
+                .filter(|v| {
+                    v.get("profiles")
+                        .and_then(|p| p.as_sequence())
+                        .is_some_and(|s| !s.is_empty())
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    let healthcheck_count = svc_map
+        .map(|m| {
+            m.values()
+                .filter(|v| v.get("healthcheck").is_some())
+                .count()
+        })
         .unwrap_or(0);
 
     let exposed_ports: Vec<u16> = services
@@ -1016,8 +1547,33 @@ fn inspect_docker_compose_workbench(
         WorkbenchBadge::new(file_name.clone(), BadgeTone::Muted),
         WorkbenchBadge::new(svc_label, BadgeTone::Info),
     ];
+    if let Some(ref name) = project_name {
+        badges.push(WorkbenchBadge::new(
+            format!("project: {name}"),
+            BadgeTone::Muted,
+        ));
+    }
+    if healthcheck_count > 0 {
+        badges.push(WorkbenchBadge::new(
+            format!("{healthcheck_count} healthcheck(s)"),
+            BadgeTone::Ok,
+        ));
+    }
+    if profiled_count > 0 {
+        badges.push(WorkbenchBadge::new(
+            format!("{profiled_count} profiled"),
+            BadgeTone::Warn,
+        ));
+    }
     for p in exposed_ports.iter().take(4) {
         badges.push(WorkbenchBadge::new(format!(":{p}"), BadgeTone::Info));
+    }
+
+    let mut warnings = Vec::new();
+    if profiled_count > 0 {
+        warnings.push(format!(
+            "{profiled_count} service(s) use Compose `profiles:` and won't start with plain `docker compose up` — pass `--profile <name>`."
+        ));
     }
 
     Some(StackWorkbenchInfo {
@@ -1025,23 +1581,37 @@ fn inspect_docker_compose_workbench(
         primary_stack: StackKind::DockerCompose,
         matched_stacks: vec![StackKind::DockerCompose],
         title: "Docker Compose Workbench".into(),
-        subtitle: "Multi-container services, exposed ports & Docker daemon status".into(),
+        subtitle: "Multi-container services, profiles, healthchecks, ports & daemon status".into(),
         badges,
         default_port,
         health_url: None,
+        docs_url: None,
         notes: vec![
             "Works with Docker Desktop, OrbStack, or Colima. Start your daemon before launching containers.".into(),
         ],
+        warnings,
         workspace_count: svc_count.max(1),
         is_docker_compose: true,
         recommended_action_names: vec![
+            "Validate Compose".into(),
             "Compose Status".into(),
             "Compose Config".into(),
             "Compose Build".into(),
             "Compose Pull".into(),
             "Compose Restart".into(),
+            "Compose Logs".into(),
         ],
     })
+}
+
+fn parse_semver_major(raw: &str) -> Option<u32> {
+    let digits: String = raw
+        .trim()
+        .trim_start_matches(['^', '~', '>', '<', '=', 'v', ' '])
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u32>().ok()
 }
 
 #[cfg(test)]
@@ -1298,5 +1868,162 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn official_docs_edge_cases_spring_gradle_rust_next_laravel_compose() {
+        // Spring Boot YAML: datasource port 5432 must NOT hijack server.port 9090,
+        // and separate management.server.port 9091 must NOT inherit context-path /api.
+        let sb = tempfile::tempdir().unwrap();
+        fs::create_dir_all(sb.path().join("src/main/resources")).unwrap();
+        fs::write(
+            sb.path().join("src/main/resources/application.yml"),
+            "spring:\n  datasource:\n    port: 5432\n  profiles:\n    active: dev\nserver:\n  port: 9090\n  servlet:\n    context-path: /api\nmanagement:\n  server:\n    port: 9091\n  endpoints:\n    web:\n      base-path: /manage\n",
+        )
+        .unwrap();
+        let cfg = parse_spring_config(sb.path());
+        assert_eq!(cfg.server_port, Some(9090));
+        assert_eq!(cfg.management_port, Some(9091));
+        assert_eq!(cfg.active_profiles.as_deref(), Some("dev"));
+        assert_eq!(
+            cfg.actuator_health_url(),
+            "http://127.0.0.1:9091/manage/health"
+        );
+        assert_eq!(
+            cfg.swagger_ui_url(),
+            "http://127.0.0.1:9090/api/swagger-ui/index.html"
+        );
+
+        // Same-port Actuator MUST inherit server.servlet.context-path.
+        let same_port = SpringConfig {
+            server_port: Some(8080),
+            context_path: "/v1".into(),
+            management_port: None,
+            management_base_path: None,
+            active_profiles: None,
+        };
+        assert_eq!(
+            same_port.actuator_health_url(),
+            "http://127.0.0.1:8080/v1/actuator/health"
+        );
+
+        // Gradle Kotlin DSL multi-arg include("app", "core", "api") must parse ALL entries.
+        let mods = parse_gradle_includes(
+            "rootProject.name = \"demo\"\ninclude(\"app\", \":core\", \"api\")\ninclude '../evil'\n",
+        );
+        assert_eq!(mods, vec!["app", "core", "api"]);
+
+        // Rust globbed workspace members (like DevPanel's own `crates/*`) must expand safely.
+        let rs = tempfile::tempdir().unwrap();
+        for c in ["alpha", "beta"] {
+            fs::create_dir_all(rs.path().join("crates").join(c).join("src")).unwrap();
+            fs::write(
+                rs.path().join("crates").join(c).join("Cargo.toml"),
+                format!("[package]\nname=\"{c}\"\nedition.workspace=true\n"),
+            )
+            .unwrap();
+            fs::write(
+                rs.path().join("crates").join(c).join("src/main.rs"),
+                "fn main() {}",
+            )
+            .unwrap();
+        }
+        fs::write(
+            rs.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\", \"../escape\"]\n[workspace.package]\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        let expanded =
+            expand_rust_workspace_members(rs.path(), &["crates/*".into(), "../escape".into()]);
+        assert_eq!(expanded.len(), 2);
+        let rep = crate::detect::detect_project(rs.path(), "p1", &[], &[]);
+        assert!(rep.services.iter().any(|s| s.name == "cargo run (alpha)"));
+        assert!(rep.services.iter().any(|s| s.name == "cargo run (beta)"));
+
+        // Vite config server.port extraction without executing JS.
+        let vt = tempfile::tempdir().unwrap();
+        fs::write(
+            vt.path().join("vite.config.ts"),
+            "export default { server: { host: true, port: 4201 } }",
+        )
+        .unwrap();
+        assert_eq!(detect_vite_config_port(vt.path()), Some(4201));
+
+        // Next.js 16 warns on missing allowedDevOrigins and removed `next lint`.
+        let nx = tempfile::tempdir().unwrap();
+        fs::write(
+            nx.path().join("package.json"),
+            r#"{"name":"n16","dependencies":{"next":"16.0.0","react":"19.0.0"},"scripts":{"dev":"next dev","lint":"next lint"}}"#,
+        )
+        .unwrap();
+        let wbs = inspect_project_workbenches(nx.path(), &[StackKind::NextJs], &[]);
+        assert!(
+            wbs[0]
+                .warnings
+                .iter()
+                .any(|w| w.contains("allowedDevOrigins"))
+        );
+        assert!(wbs[0].warnings.iter().any(|w| w.contains("next lint")));
+
+        // Laravel modern ecosystem: Reverb custom port from .env, Pail, Horizon, composer dev & audit.
+        let lv = tempfile::tempdir().unwrap();
+        fs::write(lv.path().join("artisan"), "<?php").unwrap();
+        fs::write(lv.path().join(".env"), "REVERB_SERVER_PORT=9095\n").unwrap();
+        fs::write(
+            lv.path().join("composer.json"),
+            r#"{"require":{"php":"^8.3","laravel/framework":"^12.0","laravel/reverb":"^1.0","laravel/horizon":"^5.0"},"require-dev":{"laravel/pail":"^1.0"},"scripts":{"dev":"php artisan dev"}}"#,
+        )
+        .unwrap();
+        let lv_rep = crate::detect::detect_project(lv.path(), "p1", &[], &[]);
+        assert_eq!(
+            lv_rep
+                .services
+                .iter()
+                .find(|s| s.name == "Laravel Reverb")
+                .and_then(|s| s.port),
+            Some(9095)
+        );
+        for act in [
+            "Composer Dev",
+            "Composer Audit",
+            "Horizon Status",
+            "Laravel Pail",
+        ] {
+            assert!(
+                lv_rep.actions.iter().any(|a| a.name == act),
+                "missing Laravel action {act}"
+            );
+        }
+
+        // Docker Compose env-default port + profiles warning + healthcheck badge.
+        let dc = tempfile::tempdir().unwrap();
+        fs::write(
+            dc.path().join("compose.yaml"),
+            "name: my-stack\nservices:\n  web:\n    image: nginx\n    ports:\n      - '${WEB_PORT:-8090}:80'\n    healthcheck:\n      test: ['CMD', 'curl', '-f', 'http://localhost']\n  debug:\n    image: alpine\n    profiles: ['debug']\n",
+        )
+        .unwrap();
+        let dc_rep = crate::detect::detect_project(dc.path(), "p1", &[], &[]);
+        assert_eq!(
+            dc_rep
+                .services
+                .iter()
+                .find(|s| s.name == "compose: web")
+                .and_then(|s| s.port),
+            Some(8090)
+        );
+        let dc_wbs = inspect_project_workbenches(dc.path(), &dc_rep.stacks, &dc_rep.services);
+        assert!(
+            dc_wbs[0]
+                .badges
+                .iter()
+                .any(|b| b.label == "project: my-stack")
+        );
+        assert!(
+            dc_wbs[0]
+                .badges
+                .iter()
+                .any(|b| b.label == "1 healthcheck(s)")
+        );
+        assert!(dc_wbs[0].warnings.iter().any(|w| w.contains("--profile")));
     }
 }

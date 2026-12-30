@@ -378,35 +378,7 @@ fn parse_maven_modules(xml: &str) -> Vec<String> {
 }
 
 fn detect_spring_port(dir: &Path) -> Option<u16> {
-    static RE_PROPS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?m)^\s*server\.port\s*[:=]\s*(\d{2,5})").expect("valid regex")
-    });
-    static RE_YAML: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?m)^\s*port\s*:\s*(\d{2,5})").expect("valid regex"));
-    let candidates = [
-        dir.join("src/main/resources/application.properties"),
-        dir.join("src/main/resources/application.yml"),
-        dir.join("src/main/resources/application.yaml"),
-    ];
-    for path in candidates {
-        if let Ok(text) = fs::read_to_string(&path) {
-            if let Some(c) = RE_PROPS.captures(&text)
-                && let Ok(p) = c[1].parse::<u16>()
-            {
-                return Some(p);
-            }
-            if path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.starts_with('y'))
-                && let Some(c) = RE_YAML.captures(&text)
-                && let Ok(p) = c[1].parse::<u16>()
-            {
-                return Some(p);
-            }
-        }
-    }
-    None
+    crate::stack_workbench::parse_spring_config(dir).server_port
 }
 
 fn detect_java_gradle(
@@ -557,15 +529,7 @@ fn detect_java_gradle(
 }
 
 fn parse_gradle_includes(settings_text: &str) -> Vec<String> {
-    static RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"include\s*\(?["']([^"']+)["']"#).expect("valid regex"));
-    RE.captures_iter(settings_text)
-        .filter_map(|c| {
-            c.get(1)
-                .map(|m| m.as_str().trim_start_matches(':').to_string())
-        })
-        .filter(|s| !s.is_empty() && !s.contains(".."))
-        .collect()
+    crate::stack_workbench::parse_gradle_includes(settings_text)
 }
 
 fn detect_node_package_manager(root: &Path) -> (StackKind, &'static str) {
@@ -667,7 +631,7 @@ fn detect_node_workspace(
                     } else if is_next {
                         Some(3000)
                     } else if is_vite {
-                        Some(5173)
+                        crate::stack_workbench::detect_vite_config_port(&dir).or(Some(5173))
                     } else {
                         None
                     });
@@ -820,6 +784,26 @@ fn detect_node_workspace(
                         Some(dir.clone()),
                         false,
                     ));
+                    actions.push(repo_action(
+                        "Next Info",
+                        "Show Next.js, Node.js, and dependency diagnostics",
+                        "npx",
+                        &["next", "info"],
+                        StackKind::NextJs,
+                        Some(dir.clone()),
+                        false,
+                    ));
+                }
+                if deps_contains("@biomejs/biome") || dir.join("biome.json").is_file() {
+                    actions.push(repo_action(
+                        "Biome Check",
+                        "Run Biome lint and format check (read-only)",
+                        "npx",
+                        &["@biomejs/biome", "check", "."],
+                        svc_stack.clone(),
+                        Some(dir.clone()),
+                        false,
+                    ));
                 }
             }
             if dir == root && (is_expo || is_react_native) {
@@ -938,6 +922,26 @@ fn detect_node_workspace(
                         "Check package versions compatible with current Expo SDK",
                         "npx",
                         &["expo", "install", "--check"],
+                        StackKind::Expo,
+                        Some(dir.clone()),
+                        false,
+                    ));
+                    if deps_contains("expo-dev-client") {
+                        actions.push(repo_action(
+                            "Dev Client Mode",
+                            "Start Expo targeting a custom expo-dev-client build",
+                            "npx",
+                            &["expo", "start", "--dev-client"],
+                            StackKind::Expo,
+                            Some(dir.clone()),
+                            false,
+                        ));
+                    }
+                    actions.push(repo_action(
+                        "Export Static Bundle",
+                        "Export JS bundle and assets locally via Metro (dist/)",
+                        "npx",
+                        &["expo", "export"],
                         StackKind::Expo,
                         Some(dir.clone()),
                         false,
@@ -1189,6 +1193,19 @@ fn detect_php(
             ));
         }
         if root.join("composer.json").is_file() {
+            if let Ok(cj) = serde_json::from_str::<serde_json::Value>(&composer_raw)
+                && cj.get("scripts").and_then(|s| s.get("dev")).is_some()
+            {
+                actions.push(repo_action(
+                    "Composer Dev",
+                    "Run Laravel's composer.json `dev` concurrent workflow",
+                    "composer",
+                    &["dev"],
+                    StackKind::Laravel,
+                    Some(root.to_owned()),
+                    false,
+                ));
+            }
             actions.push(repo_action(
                 "Composer Validate",
                 "Validate composer.json and lockfile consistency",
@@ -1197,6 +1214,57 @@ fn detect_php(
                 StackKind::Laravel,
                 Some(root.to_owned()),
                 false,
+            ));
+            actions.push(repo_action(
+                "Composer Audit",
+                "Scan composer.lock for known PHP security advisories",
+                "composer",
+                &["audit"],
+                StackKind::Laravel,
+                Some(root.to_owned()),
+                false,
+            ));
+        }
+        if composer_raw.contains("laravel/horizon") {
+            actions.push(repo_action(
+                "Horizon Status",
+                "Check Laravel Horizon queue supervisor status",
+                "php",
+                &["artisan", "horizon:status"],
+                StackKind::Laravel,
+                Some(root.to_owned()),
+                false,
+            ));
+        }
+        if composer_raw.contains("laravel/pail") {
+            actions.push(repo_action(
+                "Laravel Pail",
+                "Tail structured Laravel logs with Pail",
+                "php",
+                &["artisan", "pail"],
+                StackKind::Laravel,
+                Some(root.to_owned()),
+                false,
+            ));
+        }
+        if composer_raw.contains("laravel/reverb") {
+            let rport = crate::stack_workbench::detect_reverb_port(root);
+            services.push(unapproved_service(
+                project_id,
+                "Laravel Reverb".to_string(),
+                StackKind::Laravel,
+                "php",
+                vec![
+                    "artisan".into(),
+                    "reverb:start".into(),
+                    "--host=127.0.0.1".into(),
+                    format!("--port={rport}"),
+                ],
+                false,
+                root.to_owned(),
+                Some(rport),
+                CommandSource::RepoDetected,
+                "Detected laravel/reverb WebSocket server in composer.json",
             ));
         }
     } else if has_php_files {
@@ -1229,6 +1297,15 @@ fn detect_php(
                 "Validate composer.json and lockfile consistency",
                 "composer",
                 &["validate"],
+                StackKind::PhpBuiltin,
+                Some(root.to_owned()),
+                false,
+            ));
+            actions.push(repo_action(
+                "Composer Audit",
+                "Scan composer.lock for known PHP security advisories",
+                "composer",
+                &["audit"],
                 StackKind::PhpBuiltin,
                 Some(root.to_owned()),
                 false,
@@ -1324,14 +1401,11 @@ fn detect_rust(
         .and_then(|w| w.get("members"))
         .and_then(|m| m.as_array())
     {
-        for member in members {
-            let Some(rel) = member.as_str() else {
-                continue;
-            };
-            if rel.contains('*') || rel.contains("..") {
-                continue;
-            }
-            let member_dir = root.join(rel);
+        let pats: Vec<String> = members
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        for member_dir in crate::stack_workbench::expand_rust_workspace_members(root, &pats) {
             if member_dir.join("src/main.rs").is_file() {
                 let pkg_name = fs::read_to_string(member_dir.join("Cargo.toml"))
                     .ok()
@@ -1342,7 +1416,14 @@ fn detect_rust(
                             .and_then(|n| n.as_str())
                             .map(str::to_string)
                     })
-                    .unwrap_or_else(|| rel.to_string());
+                    .or_else(|| {
+                        member_dir
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| "app".to_string());
+                let member_port = crate::stack_workbench::detect_rust_port(&member_dir);
                 services.push(unapproved_service(
                     project_id,
                     format!("cargo run ({pkg_name})"),
@@ -1351,12 +1432,27 @@ fn detect_rust(
                     vec!["run".into(), "-p".into(), pkg_name],
                     false,
                     root.to_owned(),
-                    None,
+                    member_port,
                     CommandSource::RepoDetected,
                     "Detected Rust workspace binary member",
                 ));
             }
         }
+    }
+
+    if root.join("Trunk.toml").is_file() {
+        services.push(unapproved_service(
+            project_id,
+            "Trunk Serve (WASM)".to_string(),
+            StackKind::RustCargo,
+            "trunk",
+            vec!["serve".into()],
+            false,
+            root.to_owned(),
+            Some(8080),
+            CommandSource::RepoDetected,
+            "Detected Trunk.toml WASM web app",
+        ));
     }
 
     actions.push(repo_action(
@@ -1413,6 +1509,26 @@ fn detect_rust(
         Some(root.to_owned()),
         false,
     ));
+    actions.push(repo_action(
+        "Cargo Tree",
+        "Show top-level crate dependency tree",
+        "cargo",
+        &["tree", "--depth", "1"],
+        StackKind::RustCargo,
+        Some(root.to_owned()),
+        false,
+    ));
+    if root.join(".config/nextest.toml").is_file() {
+        actions.push(repo_action(
+            "Cargo Nextest",
+            "Run workspace tests in parallel with cargo-nextest",
+            "cargo",
+            &["nextest", "run", "--workspace"],
+            StackKind::RustCargo,
+            Some(root.to_owned()),
+            false,
+        ));
+    }
 }
 
 fn detect_docker_compose(
@@ -1457,6 +1573,19 @@ fn detect_docker_compose(
                             .and_then(|p| p.as_sequence())
                             .and_then(|seq| seq.first())
                             .and_then(parse_compose_host_port);
+                        let profiles: Vec<&str> = v
+                            .get("profiles")
+                            .and_then(|p| p.as_sequence())
+                            .map(|seq| seq.iter().filter_map(|i| i.as_str()).collect())
+                            .unwrap_or_default();
+                        let note = if profiles.is_empty() {
+                            format!("Detected Docker Compose v2 service in {file_name}")
+                        } else {
+                            format!(
+                                "Detected in {file_name} (requires --profile {})",
+                                profiles.join(" / ")
+                            )
+                        };
                         services.push(unapproved_service(
                             project_id,
                             format!("compose: {svc_name}"),
@@ -1473,7 +1602,7 @@ fn detect_docker_compose(
                             root.to_owned(),
                             port,
                             CommandSource::RepoDetected,
-                            &format!("Detected Docker Compose v2 service in {file_name}"),
+                            &note,
                         ));
                     }
                 }
@@ -1501,10 +1630,28 @@ fn detect_docker_compose(
         false,
     ));
     actions.push(repo_action(
+        "Validate Compose",
+        "Validate Compose syntax and interpolation quietly (`config --quiet`)",
+        "docker",
+        &["compose", "-f", &file_name, "config", "--quiet"],
+        StackKind::DockerCompose,
+        Some(root.to_owned()),
+        false,
+    ));
+    actions.push(repo_action(
         "Compose Config",
         "Validate and inspect resolved Compose configuration",
         "docker",
         &["compose", "-f", &file_name, "config"],
+        StackKind::DockerCompose,
+        Some(root.to_owned()),
+        false,
+    ));
+    actions.push(repo_action(
+        "Compose Logs",
+        "View recent logs from all Compose services (tail 100)",
+        "docker",
+        &["compose", "-f", &file_name, "logs", "--tail=100"],
         StackKind::DockerCompose,
         Some(root.to_owned()),
         false,
@@ -1548,27 +1695,7 @@ fn detect_docker_compose(
 }
 
 fn parse_compose_host_port(val: &serde_yaml_ng::Value) -> Option<u16> {
-    if let Some(s) = val.as_str() {
-        // Formats: "8080:80", "127.0.0.1:8080:80", "8080:80/tcp", "8080"
-        let trimmed = s.split('/').next().unwrap_or(s);
-        let parts: Vec<&str> = trimmed.split(':').collect();
-        let candidate = match parts.len() {
-            1 => parts[0],
-            2 => parts[0],
-            3 => parts[1],
-            _ => return None,
-        };
-        candidate.parse::<u16>().ok()
-    } else if let Some(map) = val.as_mapping() {
-        map.get("published")
-            .and_then(|p| {
-                p.as_u64()
-                    .or_else(|| p.as_str().and_then(|s| s.parse().ok()))
-            })
-            .and_then(|n| u16::try_from(n).ok())
-    } else {
-        None
-    }
+    crate::stack_workbench::parse_compose_host_port(val)
 }
 
 fn detect_custom_toml(
