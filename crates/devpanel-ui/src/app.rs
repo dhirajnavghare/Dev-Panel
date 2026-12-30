@@ -237,6 +237,11 @@ pub struct DevPanelApp {
     pub drawer_stream_filter: Option<LogStream>,
     pub drawer_logs: Vec<LogEntry>,
     pub merged_logs: Vec<LogEntry>,
+    pub expo_logs: Vec<LogEntry>,
+    pub expo_qr_show_http: bool,
+    pub expo_info_cache: BTreeMap<String, Option<devpanel_core::expo::ExpoProjectInfo>>,
+    pub bg_toast_tx: std::sync::mpsc::Sender<(String, bool)>,
+    bg_toast_rx: std::sync::mpsc::Receiver<(String, bool)>,
     pub log_search: String,
     pub log_regex: bool,
     pub log_stream_filter: Option<LogStream>,
@@ -339,6 +344,7 @@ impl DevPanelApp {
         events: Receiver<EngineEvent>,
     ) -> Self {
         install_macos_fonts(&cc.egui_ctx);
+        let (bg_toast_tx, bg_toast_rx) = std::sync::mpsc::channel();
         let menu_rx = init_menu_event_channel(cc.egui_ctx.clone());
         let app_menu = AppMenuBar::init();
         let tray = TrayController::init(cc.egui_ctx.clone());
@@ -369,6 +375,11 @@ impl DevPanelApp {
             drawer_stream_filter: None,
             drawer_logs: Vec::new(),
             merged_logs: Vec::new(),
+            expo_logs: Vec::new(),
+            expo_qr_show_http: false,
+            expo_info_cache: BTreeMap::new(),
+            bg_toast_tx,
+            bg_toast_rx,
             log_search: String::new(),
             log_regex: false,
             log_stream_filter: None,
@@ -500,6 +511,8 @@ impl DevPanelApp {
                         self.drawer_logs = entries;
                     } else if tag == "merged" {
                         self.merged_logs = entries;
+                    } else if tag == "expo" {
+                        self.expo_logs = entries;
                     }
                 }
                 EngineEvent::ActionUpdated(exec) => {
@@ -883,6 +896,34 @@ impl DevPanelApp {
         {
             self.fetch_merged_logs_now();
         }
+        // Poll logs gently for running Expo/React Native Metro service to extract live exp:// / tunnel URLs.
+        if self.active_view == NavView::Projects
+            && let Some(ref pid) = self.selected_project_id
+            && let Some(Some(info)) = self.expo_info_cache.get(pid)
+            && (info.is_expo || info.is_react_native)
+            && let Some(ref snap) = self.snap
+            && let Some(proj) = snap.projects.iter().find(|p| &p.id == pid)
+            && let Some(svc) = proj.services.iter().find(|s| {
+                s.stack
+                    .as_ref()
+                    .is_some_and(devpanel_core::models::StackKind::is_mobile_metro)
+                    || s.name.contains("start")
+                    || s.args.iter().any(|a| a == "start")
+            })
+            && snap
+                .statuses
+                .get(&svc.id)
+                .is_some_and(|st| st.lifecycle.is_active())
+        {
+            let _ = self.engine.send(EngineCommand::QueryLogs {
+                tag: "expo".into(),
+                query: LogQuery {
+                    service_ids: Some(vec![svc.id.clone()]),
+                    limit: 120,
+                    ..Default::default()
+                },
+            });
+        }
     }
 
     pub fn fetch_merged_logs_now(&self) {
@@ -1147,6 +1188,9 @@ impl eframe::App for DevPanelApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain_events(&ctx);
+        while let Ok((msg, is_err)) = self.bg_toast_rx.try_recv() {
+            self.push_toast(msg, is_err);
+        }
         self.handle_tray_actions(&ctx);
         self.handle_shortcuts(&ctx);
         self.poll_logs_if_needed();
@@ -1961,10 +2005,15 @@ impl DevPanelApp {
                     .and_then(|id| self.action_runs.get(id))
                 {
                     ui.horizontal(|ui| {
+                        // Use bright dark-surface colors because `bg_drawer` is permanently dark even in Light Mode.
                         let (icon, col) = match exec.status {
-                            ActionStatus::Running => (Icon::Clock, p.warn),
-                            ActionStatus::Succeeded => (Icon::Check, p.ok),
-                            ActionStatus::Failed | ActionStatus::Cancelled => (Icon::Alert, p.err),
+                            ActionStatus::Running => (Icon::Clock, Color32::from_rgb(251, 191, 36)),
+                            ActionStatus::Succeeded => {
+                                (Icon::Check, Color32::from_rgb(52, 211, 153))
+                            }
+                            ActionStatus::Failed | ActionStatus::Cancelled => {
+                                (Icon::Alert, Color32::from_rgb(248, 113, 113))
+                            }
                         };
                         crate::design_system::status_badge(
                             ui,

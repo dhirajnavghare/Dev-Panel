@@ -1064,6 +1064,17 @@ fn render_lan_modal(app: &mut DevPanelApp, ctx: &egui::Context, p: &Palette) {
                             .color(p.text_primary),
                     );
                     ui.add_space(SPACE_SM);
+                    let scan_hint = if qr.payload.starts_with("exp://") {
+                        "Scan with Camera (iOS) or Expo Go (Android). Metro uses REACT_NATIVE_PACKAGER_HOSTNAME so your Mac's Wi-Fi IP is advertised cleanly."
+                    } else {
+                        "Open this URL on a phone or tablet connected to the same Wi-Fi network."
+                    };
+                    ui.label(
+                        RichText::new(scan_hint)
+                            .size(TEXT_CAPTION)
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(SPACE_XS);
                     ui.horizontal(|ui| {
                         if secondary_button(ui, p, Some(Icon::Copy), "Copy URL").clicked() {
                             app.copy_with_feedback(

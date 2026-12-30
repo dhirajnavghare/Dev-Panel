@@ -15,6 +15,7 @@ pub mod detect;
 pub mod doctor;
 pub mod env_manager;
 pub mod error;
+pub mod expo;
 pub mod file_utils;
 pub mod files;
 pub mod fuzzy;

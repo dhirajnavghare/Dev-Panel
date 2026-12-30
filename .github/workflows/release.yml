@@ -102,7 +102,14 @@ jobs:
             shasum -a 256 "DevPanel-${TAG}-macos-${ARCH}.tar.gz" "DevPanel-${VER}-macos-${ARCH}.dmg" "DevPanel-macos-${ARCH}.dmg" > "SHA256SUMS-${ARCH}.txt"
           )
           cargo install --locked cargo-cyclonedx
-          cargo cyclonedx --format json --output-file "dist/DevPanel-${TAG}-${ARCH}.cdx.json"
+          cargo cyclonedx --format json --override-filename "DevPanel-${TAG}-${ARCH}"
+          SBOM_SRC="$(find crates/devpanel-ui . -maxdepth 3 -name "DevPanel-${TAG}-${ARCH}*.json" -not -path "./dist/*" 2>/dev/null | head -n1)"
+          if [[ -z "${SBOM_SRC}" ]]; then
+            echo "::error::Failed to locate generated CycloneDX SBOM for DevPanel-${TAG}-${ARCH}"
+            exit 1
+          fi
+          mv "${SBOM_SRC}" "dist/DevPanel-${TAG}-${ARCH}.cdx.json"
+          find . -maxdepth 3 -name "DevPanel-${TAG}-${ARCH}*.json" -not -path "./dist/*" -delete
 
       - name: Clean up temporary signing keychain
         if: always() && env.KC_PATH != ''
