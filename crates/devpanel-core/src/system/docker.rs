@@ -207,9 +207,9 @@ pub async fn ping_docker_socket(socket_path: &Path) -> bool {
         stream
             .write_all(b"GET /_ping HTTP/1.0\r\nHost: localhost\r\n\r\n")
             .await?;
-        let mut buf = [0u8; 256];
-        let n = stream.read(&mut buf).await?;
-        let resp = String::from_utf8_lossy(&buf[..n]);
+        let mut resp_bytes = Vec::with_capacity(256);
+        let _ = stream.take(1024).read_to_end(&mut resp_bytes).await?;
+        let resp = String::from_utf8_lossy(&resp_bytes);
         Ok::<bool, std::io::Error>(resp.contains("200 OK") && resp.contains("OK"))
     })
     .await;

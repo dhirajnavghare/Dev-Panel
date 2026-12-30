@@ -10,7 +10,7 @@ use crate::design_system::{
 use crate::theme::Palette;
 use devpanel_core::models::{
     ApprovalRecord, CommandSource, CustomAction, ProjectGroup, ReadinessProbe, ServiceConfig,
-    ServiceLanConfig, StartProfile, SystemServiceDef, SystemServiceKind,
+    StartProfile, SystemServiceDef, SystemServiceKind,
 };
 use devpanel_core::runtime::EngineCommand;
 use devpanel_core::system::ConflictResolution;
@@ -121,6 +121,78 @@ fn render_command_palette(app: &mut DevPanelApp, ctx: &egui::Context, p: &Palett
             label: "Ports & Conflicts".into(),
             shortcut: Some("Cmd+4"),
             action: PaletteAction::Nav(NavView::Ports),
+            accent: false,
+        },
+        PaletteEntry {
+            icon: Icon::Folder,
+            category: "Navigate",
+            label: "File Explorer".into(),
+            shortcut: Some("Cmd+Shift+E"),
+            action: PaletteAction::Nav(NavView::Files),
+            accent: false,
+        },
+        PaletteEntry {
+            icon: Icon::Layers,
+            category: "Navigate",
+            label: "Workspaces".into(),
+            shortcut: None,
+            action: PaletteAction::Nav(NavView::Workspaces),
+            accent: false,
+        },
+        PaletteEntry {
+            icon: Icon::Cpu,
+            category: "Navigate",
+            label: "Processes".into(),
+            shortcut: Some("Cmd+Shift+P"),
+            action: PaletteAction::Nav(NavView::Processes),
+            accent: false,
+        },
+        PaletteEntry {
+            icon: Icon::Layers,
+            category: "Navigate",
+            label: "Installed Applications".into(),
+            shortcut: None,
+            action: PaletteAction::Nav(NavView::Apps),
+            accent: false,
+        },
+        PaletteEntry {
+            icon: Icon::Copy,
+            category: "Navigate",
+            label: "Clipboard History".into(),
+            shortcut: None,
+            action: PaletteAction::Nav(NavView::Clipboard),
+            accent: false,
+        },
+        PaletteEntry {
+            icon: Icon::Settings,
+            category: "Navigate",
+            label: "Developer Environment".into(),
+            shortcut: None,
+            action: PaletteAction::Nav(NavView::Environment),
+            accent: false,
+        },
+        PaletteEntry {
+            icon: Icon::Folder,
+            category: "Navigate",
+            label: "Storage Analyzer".into(),
+            shortcut: None,
+            action: PaletteAction::Nav(NavView::Storage),
+            accent: false,
+        },
+        PaletteEntry {
+            icon: Icon::Edit,
+            category: "Navigate",
+            label: "File Utilities (Diff, Hash, Rename, Archive, Sync)".into(),
+            shortcut: None,
+            action: PaletteAction::Nav(NavView::FileUtils),
+            accent: false,
+        },
+        PaletteEntry {
+            icon: Icon::Info,
+            category: "Navigate",
+            label: "System & Network Utilities".into(),
+            shortcut: None,
+            action: PaletteAction::Nav(NavView::SystemUtils),
             accent: false,
         },
         PaletteEntry {
@@ -309,8 +381,9 @@ fn render_command_palette(app: &mut DevPanelApp, ctx: &egui::Context, p: &Palett
                         .frame(egui::Frame::NONE)
                         .desired_width((ui.available_width() - 44.0).max(120.0)),
                 );
-                if ctx.memory(|m| m.focused().is_none()) {
+                if app.cmd_palette_focus_pending || ctx.memory(|m| m.focused().is_none()) {
                     te.request_focus();
+                    app.cmd_palette_focus_pending = false;
                 }
                 kbd_chip(ui, p, "Esc");
             });
@@ -491,8 +564,13 @@ fn render_quit_modal(app: &mut DevPanelApp, ctx: &egui::Context, p: &Palette) {
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 draw_icon(ui, Icon::Alert, 18.0, p.warn);
+                let headline = if running == 0 {
+                    "No managed services are currently running".to_string()
+                } else {
+                    format!("{running} managed service(s) are still running")
+                };
                 ui.label(
-                    RichText::new(format!("{running} managed service(s) are still running"))
+                    RichText::new(headline)
                         .size(TEXT_SECTION)
                         .strong()
                         .color(p.text_primary),
@@ -599,6 +677,16 @@ fn render_service_editor(app: &mut DevPanelApp, ctx: &egui::Context, p: &Palette
                     .desired_width(f32::INFINITY),
             );
 
+            ui.label(
+                RichText::new("URL (optional)")
+                    .size(TEXT_META)
+                    .color(p.text_secondary),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut ed.url)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(f32::INFINITY),
+            );
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Port:")
@@ -709,6 +797,10 @@ fn render_service_editor(app: &mut DevPanelApp, ctx: &egui::Context, p: &Palette
                             }
                         }
                     }
+                    if ed.name.trim().is_empty() || ed.command.trim().is_empty() {
+                        app.push_toast("Service name and command are required.", true);
+                        return;
+                    }
                     let port = ed.port_text.trim().parse::<u16>().ok().filter(|&v| v > 0);
                     let probe = match ed.probe_kind {
                         ProbeKindChoice::None => None,
@@ -717,13 +809,22 @@ fn render_service_editor(app: &mut DevPanelApp, ctx: &egui::Context, p: &Palette
                                 .probe_target
                                 .rsplit_once(':')
                                 .unwrap_or(("127.0.0.1", ed.probe_target.as_str()));
-                            prt.parse::<u16>().ok().map(|pnum| ReadinessProbe::Tcp {
-                                host: h.trim().to_string(),
-                                port: pnum,
-                                timeout_ms: 1_500,
-                                interval_ms: 500,
-                                max_wait_ms: 20_000,
-                            })
+                            match prt.trim().parse::<u16>().ok().filter(|&pnum| pnum > 0) {
+                                Some(pnum) => Some(ReadinessProbe::Tcp {
+                                    host: h.trim().to_string(),
+                                    port: pnum,
+                                    timeout_ms: 1_500,
+                                    interval_ms: 500,
+                                    max_wait_ms: 20_000,
+                                }),
+                                None => {
+                                    app.push_toast(
+                                        "Invalid TCP probe port. Use host:port (e.g. 127.0.0.1:5432).",
+                                        true,
+                                    );
+                                    return;
+                                }
+                            }
                         }
                         ProbeKindChoice::Http => Some(ReadinessProbe::Http {
                             url: ed.probe_target.trim().to_string(),
@@ -734,17 +835,26 @@ fn render_service_editor(app: &mut DevPanelApp, ctx: &egui::Context, p: &Palette
                             max_wait_ms: 20_000,
                         }),
                     };
+                    // Preserve existing ServiceConfig metadata (stack, lan_config, auto_open_browser, color_hint, approval) when editing.
+                    let existing = if ed.is_new {
+                        None
+                    } else {
+                        app.snap.as_ref().and_then(|s| {
+                            s.projects
+                                .iter()
+                                .flat_map(|pr| pr.services.iter())
+                                .find(|sv| sv.id == ed.service_id)
+                                .cloned()
+                        })
+                    };
+                    let parsed_args = split_cli_args(&ed.args_text);
                     let mut svc = ServiceConfig {
                         id: ed.service_id.clone(),
                         project_id: ed.project_id.clone(),
                         name: ed.name.trim().to_string(),
-                        stack: None,
+                        stack: existing.as_ref().and_then(|e| e.stack.clone()),
                         command: ed.command.trim().to_string(),
-                        args: ed
-                            .args_text
-                            .split_whitespace()
-                            .map(str::to_string)
-                            .collect(),
+                        args: parsed_args,
                         use_shell: ed.use_shell,
                         cwd: PathBuf::from(ed.cwd.trim()),
                         port,
@@ -762,12 +872,20 @@ fn render_service_editor(app: &mut DevPanelApp, ctx: &egui::Context, p: &Palette
                         depends_on: ed.depends_on.iter().cloned().collect(),
                         readiness_probe: probe,
                         restart_policy: Some(ed.restart_policy),
-                        lan_config: ServiceLanConfig::default(),
+                        lan_config: existing
+                            .as_ref()
+                            .map(|e| e.lan_config.clone())
+                            .unwrap_or_default(),
                         source: ed.source,
-                        approval: ApprovalRecord::default(),
-                        auto_open_browser: false,
-                        color_hint: None,
+                        approval: existing
+                            .as_ref()
+                            .map(|e| e.approval.clone())
+                            .unwrap_or_default(),
+                        auto_open_browser: existing.as_ref().is_some_and(|e| e.auto_open_browser),
+                        color_hint: existing.as_ref().and_then(|e| e.color_hint.clone()),
                     };
+                    app.workbench_cache.remove(&ed.project_id);
+                    app.expo_info_cache.remove(&ed.project_id);
                     if ed.is_new {
                         if ed.approve_on_save {
                             devpanel_core::security::approval::approve_service(
@@ -944,6 +1062,16 @@ fn render_sys_service_editor(app: &mut DevPanelApp, ctx: &egui::Context, p: &Pal
             );
             ui.add(
                 egui::TextEdit::singleline(&mut ed.plist_path)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.label(
+                RichText::new("URL (optional)")
+                    .size(TEXT_META)
+                    .color(p.text_secondary),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut ed.url)
                     .font(egui::TextStyle::Monospace)
                     .desired_width(f32::INFINITY),
             );
@@ -1268,6 +1396,8 @@ fn render_confirm_delete(app: &mut DevPanelApp, ctx: &egui::Context, p: &Palette
                             service_id,
                             ..
                         } => {
+                            app.workbench_cache.remove(&project_id);
+                            app.expo_info_cache.remove(&project_id);
                             let _ = app.engine.send(EngineCommand::DeleteService {
                                 project_id,
                                 service_id,
@@ -1359,11 +1489,11 @@ fn render_profile_modal(app: &mut DevPanelApp, ctx: &egui::Context, p: &Palette)
             search_field(
                 ui,
                 p,
-                &mut app.service_search,
+                &mut app.new_profile_service_filter,
                 "Filter services (optional)…",
                 ui.available_width() - 36.0,
             );
-            let q = app.service_search.to_lowercase();
+            let q = app.new_profile_service_filter.to_lowercase();
             egui::ScrollArea::vertical()
                 .max_height(130.0)
                 .show(ui, |ui| {
@@ -1412,4 +1542,50 @@ fn render_profile_modal(app: &mut DevPanelApp, ctx: &egui::Context, p: &Palette)
                 }
             });
         });
+}
+
+/// Tokenizes CLI arguments honoring single/double quotes and backslash escapes.
+fn split_cli_args(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut has_token = false;
+    for ch in raw.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            has_token = true;
+            continue;
+        }
+        match ch {
+            '\\' if !in_single => {
+                escaped = true;
+                has_token = true;
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                has_token = true;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if has_token {
+                    out.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        out.push(cur);
+    }
+    out
 }

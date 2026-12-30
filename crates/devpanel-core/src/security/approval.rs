@@ -35,7 +35,16 @@ pub fn compute_command_fingerprint(
 }
 
 pub fn service_fingerprint(svc: &ServiceConfig) -> String {
-    compute_command_fingerprint(&svc.command, &svc.args, svc.use_shell, &svc.cwd, &svc.env)
+    let mut hasher = Sha256::new();
+    hasher.update(
+        compute_command_fingerprint(&svc.command, &svc.args, svc.use_shell, &svc.cwd, &svc.env)
+            .as_bytes(),
+    );
+    if let Some(ref ef) = svc.env_file {
+        hasher.update(b"\0env_file:");
+        hasher.update(ef.to_string_lossy().as_bytes());
+    }
+    hex::encode(hasher.finalize())
 }
 
 pub fn action_fingerprint(action: &CustomAction, effective_cwd: &Path) -> String {
@@ -49,14 +58,7 @@ pub fn action_fingerprint(action: &CustomAction, effective_cwd: &Path) -> String
 }
 
 pub fn is_approval_valid(source: CommandSource, approval: &ApprovalRecord, fp: &str) -> bool {
-    // User-created commands still store approval on save, while untrusted origins
-    // strictly require a matching fingerprint.
-    if matches!(source, CommandSource::UserCreated) && approval.approved {
-        return approval
-            .approved_fingerprint
-            .as_deref()
-            .is_none_or(|stored| stored == fp);
-    }
+    let _ = source;
     approval.approved && approval.approved_fingerprint.as_deref() == Some(fp)
 }
 
@@ -106,4 +108,47 @@ pub fn approve_action(action: &mut CustomAction, effective_cwd: &Path, note: Opt
         approved_at: Some(Utc::now()),
         source_note: note,
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requires_matching_fingerprint_even_for_user_created_and_covers_env_file() {
+        let mut svc = ServiceConfig {
+            id: "s1".into(),
+            project_id: "p1".into(),
+            name: "svc".into(),
+            cwd: std::path::PathBuf::from("/tmp"),
+            command: "echo".into(),
+            args: vec!["hi".into()],
+            use_shell: false,
+            env: BTreeMap::new(),
+            env_file: None,
+            port: None,
+            url: None,
+            stack: None,
+            depends_on: vec![],
+            readiness_probe: None,
+            restart_policy: Default::default(),
+            auto_open_browser: false,
+            color_hint: None,
+            lan_config: Default::default(),
+            source: CommandSource::UserCreated,
+            approval: ApprovalRecord {
+                approved: true,
+                approved_fingerprint: None,
+                approved_at: None,
+                source_note: None,
+            },
+        };
+        assert!(ensure_service_approved(&svc).is_err());
+
+        approve_service(&mut svc, None);
+        assert!(ensure_service_approved(&svc).is_ok());
+
+        svc.env_file = Some(std::path::PathBuf::from("/tmp/.env"));
+        assert!(ensure_service_approved(&svc).is_err());
+    }
 }

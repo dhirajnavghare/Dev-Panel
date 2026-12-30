@@ -151,10 +151,10 @@ pub fn render_onboarding_wizard(app: &mut DevPanelApp, ctx: &egui::Context, p: &
                         }
                         if secondary_button(ui, p, Some(Icon::Folder), "Scan Workspace Folder…")
                             .clicked()
+                            && app.open_folder_picker_scan()
                         {
                             app.active_view = NavView::Projects;
                             app.projects_tab = ProjectsTab::Discover;
-                            app.open_folder_picker_scan();
                             app.onboarding_force_open = false;
                             let _ = app.engine.send(EngineCommand::CompleteOnboarding);
                         }

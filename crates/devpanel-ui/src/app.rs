@@ -227,6 +227,7 @@ pub struct DevPanelApp {
     pub project_search: String,
     pub project_group_filter: Option<String>,
     pub service_search: String,
+    pub new_profile_service_filter: String,
     pub service_status_filter: ServiceFilterMode,
 
     // Logs & Output Drawer
@@ -274,6 +275,7 @@ pub struct DevPanelApp {
     // Security / MCP
     pub reveal_mcp_token: bool,
     pub http_port_draft: String,
+    pub last_synced_mcp_port: Option<u16>,
 
     // Notifications (local UI preferences)
     pub notify_on_crash: bool,
@@ -283,6 +285,7 @@ pub struct DevPanelApp {
     // Cached macOS Settings states (queried lazily to avoid per-frame IPC/Keychain calls)
     pub cached_login_item: Option<devpanel_core::macos_native::LoginItemState>,
     pub cached_keychain_mcp: Option<bool>,
+    pub cached_permissions: Option<(Instant, Vec<devpanel_core::permissions::PermissionStatus>)>,
     pub update_state: UpdateUiState,
 
     // Micro-interactions & Loading
@@ -293,6 +296,7 @@ pub struct DevPanelApp {
     pub cmd_palette_open: bool,
     pub cmd_palette_query: String,
     pub cmd_palette_idx: usize,
+    pub cmd_palette_focus_pending: bool,
     pub onboarding_step: usize,
     pub onboarding_force_open: bool,
     pub quit_modal_open: bool,
@@ -368,6 +372,7 @@ impl DevPanelApp {
             project_search: String::new(),
             project_group_filter: None,
             service_search: String::new(),
+            new_profile_service_filter: String::new(),
             service_status_filter: ServiceFilterMode::All,
             drawer_open: false,
             drawer_tab: DrawerTab::ServiceLogs,
@@ -405,17 +410,20 @@ impl DevPanelApp {
             selected_history_cmds: BTreeMap::new(),
             reveal_mcp_token: false,
             http_port_draft: "39742".into(),
+            last_synced_mcp_port: None,
             notify_on_crash: true,
             notify_on_approval: true,
             notify_on_port_conflict: true,
             cached_login_item: None,
             cached_keychain_mcp: None,
+            cached_permissions: None,
             update_state: UpdateUiState::default(),
             busy_label: None,
             copied_key: None,
             cmd_palette_open: false,
             cmd_palette_query: String::new(),
             cmd_palette_idx: 0,
+            cmd_palette_focus_pending: false,
             onboarding_step: 0,
             onboarding_force_open: false,
             quit_modal_open: false,
@@ -493,7 +501,13 @@ impl DevPanelApp {
                         apply_theme(ctx, &palette);
                         self.applied_dark = Some(palette.dark);
                     }
-                    self.http_port_draft = snap.config.mcp.http_port.to_string();
+                    // Only sync http_port_draft when the saved config value actually changes,
+                    // so mid-typing edits aren't clobbered by periodic snapshots.
+                    if self.last_synced_mcp_port != Some(snap.config.mcp.http_port) {
+                        self.http_port_draft = snap.config.mcp.http_port.to_string();
+                        self.last_synced_mcp_port = Some(snap.config.mcp.http_port);
+                    }
+                    let prev_sel = self.selected_project_id.clone();
                     if self.selected_project_id.is_none()
                         || !snap
                             .projects
@@ -502,6 +516,14 @@ impl DevPanelApp {
                     {
                         self.selected_project_id = snap.projects.first().map(|p| p.id.clone());
                     }
+                    if self.selected_project_id != prev_sel {
+                        self.workbench_logs.clear();
+                    }
+                    // Clear stale metadata caches whenever project/service counts or names change.
+                    self.workbench_cache
+                        .retain(|pid, _| snap.projects.iter().any(|p| &p.id == pid));
+                    self.expo_info_cache
+                        .retain(|pid, _| snap.projects.iter().any(|p| &p.id == pid));
                     if let Some(ref mut tray) = self.tray {
                         tray.sync_menu(&snap.projects, &snap.statuses);
                     }
@@ -558,27 +580,39 @@ impl DevPanelApp {
                     self.busy_label = None;
                 }
                 EngineEvent::FolderScanResult(items) => {
+                    for p in &items {
+                        let safe_ids: BTreeSet<String> = p
+                            .suggested_commands
+                            .iter()
+                            .filter(|c| !c.blocked)
+                            .map(|c| c.id.clone())
+                            .collect();
+                        self.selected_history_cmds
+                            .entry(p.id.clone())
+                            .or_insert(safe_ids);
+                    }
                     self.push_toast(format!("Found {} project folder(s).", items.len()), false);
                     self.folder_scan_results = items;
                     self.busy_label = None;
                 }
                 EngineEvent::LanPlanReady(plan) => {
                     let qr = QrMatrix::generate(&plan.lan_url).ok();
-                    if let Some(ref mut lm) = self.lan_modal {
+                    if let Some(ref mut lm) = self.lan_modal
+                        && lm.service_id == plan.service_id
+                    {
                         lm.active_plan = Some(plan);
                         lm.qr = qr;
                     }
                 }
                 EngineEvent::Toast { message, is_error } => {
-                    if !is_error || self.notify_on_crash {
-                        if is_error && !self.window_visible && self.notify_on_crash {
-                            devpanel_core::macos_native::send_macos_notification(
-                                "DevPanel Alert",
-                                &message,
-                            );
-                        }
-                        self.push_toast(message, is_error);
+                    // Always display direct in-app error toasts; only gate macOS banner alerts on notify_on_crash.
+                    if is_error && !self.window_visible && self.notify_on_crash {
+                        devpanel_core::macos_native::send_macos_notification(
+                            "DevPanel Alert",
+                            &message,
+                        );
                     }
+                    self.push_toast(message, is_error);
                 }
                 EngineEvent::ShutdownComplete => {
                     self.allow_real_close = true;
@@ -652,7 +686,7 @@ impl DevPanelApp {
                     self.window_visible = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    self.quit_modal_open = true;
+                    self.request_quit();
                 }
             }
         }
@@ -682,7 +716,7 @@ impl DevPanelApp {
             }
             AppMenuAction::QuitPrompt => {
                 reveal_window(self);
-                self.quit_modal_open = true;
+                self.request_quit();
             }
             AppMenuAction::AddProject => {
                 reveal_window(self);
@@ -690,15 +724,18 @@ impl DevPanelApp {
             }
             AppMenuAction::QuickLauncher => {
                 reveal_window(self);
+                self.cmd_palette_open = false;
                 self.launcher.open = true;
                 self.launcher.query.clear();
                 self.launcher.selected_idx = 0;
             }
             AppMenuAction::CommandPalette => {
                 reveal_window(self);
+                self.launcher.open = false;
                 self.cmd_palette_open = !self.cmd_palette_open;
                 self.cmd_palette_query.clear();
                 self.cmd_palette_idx = 0;
+                self.cmd_palette_focus_pending = self.cmd_palette_open;
             }
             AppMenuAction::NewFileTab => {
                 reveal_window(self);
@@ -818,9 +855,11 @@ impl DevPanelApp {
                     self.monitor_state.refresh_processes();
                 }
                 if cmd && i.key_pressed(egui::Key::K) {
+                    self.launcher.open = false;
                     self.cmd_palette_open = !self.cmd_palette_open;
                     self.cmd_palette_query.clear();
                     self.cmd_palette_idx = 0;
+                    self.cmd_palette_focus_pending = self.cmd_palette_open;
                 }
                 if cmd && i.key_pressed(egui::Key::Num1) {
                     self.active_view = NavView::Overview;
@@ -844,10 +883,10 @@ impl DevPanelApp {
                 if cmd && i.key_pressed(egui::Key::O) {
                     open_picker = true;
                 }
-                if cmd && i.key_pressed(egui::Key::D) {
+                if cmd && !shift && i.key_pressed(egui::Key::D) {
                     self.drawer_open = !self.drawer_open;
                 }
-                if cmd && i.key_pressed(egui::Key::L) {
+                if cmd && !shift && i.key_pressed(egui::Key::L) {
                     self.active_view = NavView::Services;
                     self.services_tab = ServicesTab::LiveLogs;
                 }
@@ -861,7 +900,7 @@ impl DevPanelApp {
                     let _ = self.engine.send(EngineCommand::RefreshAll);
                 }
                 if cmd && i.key_pressed(egui::Key::Q) {
-                    self.quit_modal_open = true;
+                    self.request_quit();
                 }
             }
         });
@@ -960,7 +999,26 @@ impl DevPanelApp {
         }
     }
 
-    pub fn open_folder_picker_scan(&mut self) {
+    pub fn request_quit(&mut self) {
+        let action = self
+            .snap
+            .as_ref()
+            .map(|s| s.config.general.default_quit_action)
+            .unwrap_or(devpanel_core::models::QuitAction::Ask);
+        match action {
+            devpanel_core::models::QuitAction::StopAll => {
+                let _ = self.engine.send(EngineCommand::QuitStopAll);
+            }
+            devpanel_core::models::QuitAction::Detach => {
+                let _ = self.engine.send(EngineCommand::QuitDetach);
+            }
+            devpanel_core::models::QuitAction::Ask => {
+                self.quit_modal_open = true;
+            }
+        }
+    }
+
+    pub fn open_folder_picker_scan(&mut self) -> bool {
         if let Some(path) = rfd::FileDialog::new()
             .set_title("Select Workspace Folder to Scan")
             .pick_folder()
@@ -969,6 +1027,9 @@ impl DevPanelApp {
             let _ = self.engine.send(EngineCommand::ScanFolder { root: path });
             self.active_view = NavView::Projects;
             self.projects_tab = ProjectsTab::Discover;
+            true
+        } else {
+            false
         }
     }
 
@@ -1229,6 +1290,7 @@ impl eframe::App for DevPanelApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 match act {
                     ShortcutAction::QuickLauncher => {
+                        self.cmd_palette_open = false;
                         self.launcher.open = true;
                         self.launcher.query.clear();
                         self.launcher.selected_idx = 0;
@@ -1276,7 +1338,7 @@ impl eframe::App for DevPanelApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 self.window_visible = false;
             } else {
-                self.quit_modal_open = true;
+                self.request_quit();
             }
         }
 
@@ -1475,9 +1537,11 @@ impl DevPanelApp {
             .on_hover_text("Open Command Palette (Cmd+K)")
             .clicked()
         {
+            self.launcher.open = false;
             self.cmd_palette_open = true;
             self.cmd_palette_query.clear();
             self.cmd_palette_idx = 0;
+            self.cmd_palette_focus_pending = true;
         }
 
         ui.add_space(SPACE_MD);
@@ -1598,6 +1662,7 @@ impl DevPanelApp {
                 .on_hover_text("Global fuzzy launcher (Option+Space)")
                 .clicked()
                 {
+                    self.cmd_palette_open = false;
                     self.launcher.open = true;
                     self.launcher.query.clear();
                     self.launcher.selected_idx = 0;
@@ -1901,154 +1966,167 @@ impl DevPanelApp {
 
     fn render_drawer(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let log_fg = Color32::from_rgb(226, 232, 240);
-        ui.horizontal(|ui| {
-            if ui
-                .selectable_label(
-                    self.drawer_tab == DrawerTab::ServiceLogs,
-                    RichText::new("Service Logs").color(log_fg),
-                )
-                .clicked()
-            {
-                self.drawer_tab = DrawerTab::ServiceLogs;
-            }
-            if ui
-                .selectable_label(
-                    self.drawer_tab == DrawerTab::ActionOutput,
-                    RichText::new(format!("Action Output ({})", self.action_runs.len()))
-                        .color(log_fg),
-                )
-                .clicked()
-            {
-                self.drawer_tab = DrawerTab::ActionOutput;
-            }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon_button(ui, p, Icon::Close, "Close drawer (Cmd+D)", Some(log_fg)).clicked() {
-                    self.drawer_open = false;
+        // Scope dark hover/selection fills inside the permanently dark drawer so tabs stay legible in Light Mode.
+        ui.scope(|ui| {
+            let v = ui.visuals_mut();
+            v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            v.widgets.hovered.bg_fill = Color32::from_rgb(45, 53, 72);
+            v.widgets.hovered.weak_bg_fill = Color32::from_rgb(45, 53, 72);
+            v.widgets.active.bg_fill = Color32::from_rgb(56, 67, 92);
+            v.selection.bg_fill = Color32::from_rgb(37, 99, 235);
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(
+                        self.drawer_tab == DrawerTab::ServiceLogs,
+                        RichText::new("Service Logs").color(log_fg),
+                    )
+                    .clicked()
+                {
+                    self.drawer_tab = DrawerTab::ServiceLogs;
                 }
-                if self.drawer_tab == DrawerTab::ServiceLogs {
-                    if ui.small_button("Clear").clicked()
-                        && let Some(ref sid) = self.drawer_service_id
+                if ui
+                    .selectable_label(
+                        self.drawer_tab == DrawerTab::ActionOutput,
+                        RichText::new(format!("Action Output ({})", self.action_runs.len()))
+                            .color(log_fg),
+                    )
+                    .clicked()
+                {
+                    self.drawer_tab = DrawerTab::ActionOutput;
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icon_button(ui, p, Icon::Close, "Close drawer (Cmd+D)", Some(log_fg))
+                        .clicked()
                     {
-                        let _ = self.engine.send(EngineCommand::ClearLogs {
-                            service_id: Some(sid.clone()),
-                        });
-                        self.drawer_logs.clear();
+                        self.drawer_open = false;
                     }
-                    let copy_lbl = if self.is_recently_copied("drawer_logs") {
-                        "Copied!"
-                    } else {
-                        "Copy"
-                    };
-                    if ui.small_button(copy_lbl).clicked() {
-                        let text: String = self
-                            .drawer_logs
-                            .iter()
-                            .map(|l| l.plain.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        self.copy_with_feedback(
-                            ui.ctx(),
-                            "drawer_logs",
-                            text,
-                            "Copied service logs.",
-                        );
-                    }
-                    let pause_lbl = if self.log_auto_scroll {
-                        "Pause"
-                    } else {
-                        "Resume"
-                    };
-                    if ui.small_button(pause_lbl).clicked() {
-                        self.log_auto_scroll = !self.log_auto_scroll;
-                    }
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.drawer_search)
-                            .hint_text("Filter logs…")
-                            .desired_width(150.0),
-                    );
-                } else if let Some(run_id) = self.selected_run_id.clone()
-                    && let Some(exec) = self.action_runs.get(&run_id)
-                    && exec.status == ActionStatus::Running
-                    && ui.small_button("Cancel Run").clicked()
-                {
-                    let _ = self.engine.send(EngineCommand::CancelAction { run_id });
-                }
-            });
-        });
-        ui.separator();
-
-        match self.drawer_tab {
-            DrawerTab::ServiceLogs => {
-                egui::ScrollArea::vertical()
-                    .stick_to_bottom(self.log_auto_scroll)
-                    .show(ui, |ui| {
-                        if self.drawer_logs.is_empty() {
-                            ui.add_space(SPACE_SM);
-                            ui.horizontal(|ui| {
-                                draw_icon(ui, Icon::Logs, 14.0, p.text_muted);
-                                ui.label(
-                                    RichText::new(
-                                        "Logs appear here as soon as a service prints output.",
-                                    )
-                                    .color(Color32::from_rgb(160, 170, 188)),
-                                );
+                    if self.drawer_tab == DrawerTab::ServiceLogs {
+                        if ui.small_button("Clear").clicked()
+                            && let Some(ref sid) = self.drawer_service_id
+                        {
+                            let _ = self.engine.send(EngineCommand::ClearLogs {
+                                service_id: Some(sid.clone()),
                             });
-                        } else {
-                            for entry in &self.drawer_logs {
-                                ui.label(spans_to_layout_job(&entry.spans, entry.stream, 12.0));
-                            }
+                            self.drawer_logs.clear();
                         }
-                    });
-            }
-            DrawerTab::ActionOutput => {
-                if let Some(exec) = self
-                    .selected_run_id
-                    .as_ref()
-                    .and_then(|id| self.action_runs.get(id))
-                {
-                    ui.horizontal(|ui| {
-                        // Use bright dark-surface colors because `bg_drawer` is permanently dark even in Light Mode.
-                        let (icon, col) = match exec.status {
-                            ActionStatus::Running => (Icon::Clock, Color32::from_rgb(251, 191, 36)),
-                            ActionStatus::Succeeded => {
-                                (Icon::Check, Color32::from_rgb(52, 211, 153))
-                            }
-                            ActionStatus::Failed | ActionStatus::Cancelled => {
-                                (Icon::Alert, Color32::from_rgb(248, 113, 113))
-                            }
+                        let copy_lbl = if self.is_recently_copied("drawer_logs") {
+                            "Copied!"
+                        } else {
+                            "Copy"
                         };
-                        crate::design_system::status_badge(
-                            ui,
-                            icon,
-                            &format!("{:?}", exec.status),
-                            col,
+                        if ui.small_button(copy_lbl).clicked() {
+                            let text: String = self
+                                .drawer_logs
+                                .iter()
+                                .map(|l| l.plain.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            self.copy_with_feedback(
+                                ui.ctx(),
+                                "drawer_logs",
+                                text,
+                                "Copied service logs.",
+                            );
+                        }
+                        let pause_lbl = if self.log_auto_scroll {
+                            "Pause"
+                        } else {
+                            "Resume"
+                        };
+                        if ui.small_button(pause_lbl).clicked() {
+                            self.log_auto_scroll = !self.log_auto_scroll;
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.drawer_search)
+                                .hint_text("Filter logs…")
+                                .desired_width(150.0),
                         );
-                        ui.label(
-                            RichText::new(format!(
-                                "{}  —  {}",
-                                exec.action_name, exec.command_display
-                            ))
-                            .color(Color32::from_rgb(203, 213, 225))
-                            .monospace()
-                            .size(12.0),
-                        );
-                    });
+                    } else if let Some(run_id) = self.selected_run_id.clone()
+                        && let Some(exec) = self.action_runs.get(&run_id)
+                        && exec.status == ActionStatus::Running
+                        && ui.small_button("Cancel Run").clicked()
+                    {
+                        let _ = self.engine.send(EngineCommand::CancelAction { run_id });
+                    }
+                });
+            });
+            ui.separator();
+
+            match self.drawer_tab {
+                DrawerTab::ServiceLogs => {
                     egui::ScrollArea::vertical()
-                        .stick_to_bottom(true)
+                        .stick_to_bottom(self.log_auto_scroll)
                         .show(ui, |ui| {
-                            for entry in &exec.output_lines {
-                                ui.label(spans_to_layout_job(&entry.spans, entry.stream, 12.0));
+                            if self.drawer_logs.is_empty() {
+                                ui.add_space(SPACE_SM);
+                                ui.horizontal(|ui| {
+                                    draw_icon(ui, Icon::Logs, 14.0, p.text_muted);
+                                    ui.label(
+                                        RichText::new(
+                                            "Logs appear here as soon as a service prints output.",
+                                        )
+                                        .color(Color32::from_rgb(160, 170, 188)),
+                                    );
+                                });
+                            } else {
+                                for entry in &self.drawer_logs {
+                                    ui.label(spans_to_layout_job(&entry.spans, entry.stream, 12.0));
+                                }
                             }
                         });
-                } else {
-                    ui.label(
-                        RichText::new("Run any project action to watch its live output here.")
-                            .color(Color32::from_rgb(160, 170, 188)),
-                    );
+                }
+                DrawerTab::ActionOutput => {
+                    if let Some(exec) = self
+                        .selected_run_id
+                        .as_ref()
+                        .and_then(|id| self.action_runs.get(id))
+                    {
+                        ui.horizontal(|ui| {
+                            // Use bright dark-surface colors because `bg_drawer` is permanently dark even in Light Mode.
+                            let (icon, col) = match exec.status {
+                                ActionStatus::Running => {
+                                    (Icon::Clock, Color32::from_rgb(251, 191, 36))
+                                }
+                                ActionStatus::Succeeded => {
+                                    (Icon::Check, Color32::from_rgb(52, 211, 153))
+                                }
+                                ActionStatus::Failed | ActionStatus::Cancelled => {
+                                    (Icon::Alert, Color32::from_rgb(248, 113, 113))
+                                }
+                            };
+                            crate::design_system::status_badge(
+                                ui,
+                                icon,
+                                &format!("{:?}", exec.status),
+                                col,
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}  —  {}",
+                                    exec.action_name, exec.command_display
+                                ))
+                                .color(Color32::from_rgb(203, 213, 225))
+                                .monospace()
+                                .size(12.0),
+                            );
+                        });
+                        egui::ScrollArea::vertical()
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                for entry in &exec.output_lines {
+                                    ui.label(spans_to_layout_job(&entry.spans, entry.stream, 12.0));
+                                }
+                            });
+                    } else {
+                        ui.label(
+                            RichText::new("Run any project action to watch its live output here.")
+                                .color(Color32::from_rgb(160, 170, 188)),
+                        );
+                    }
                 }
             }
-        }
+        });
     }
 
     fn render_toasts(&self, ctx: &egui::Context, p: &Palette) {

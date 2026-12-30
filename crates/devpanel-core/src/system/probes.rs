@@ -20,7 +20,14 @@ pub async fn run_probe_once(probe: &ReadinessProbe) -> ProbeOutcome {
             timeout_ms,
             ..
         } => {
-            let addr = format!("{host}:{port}");
+            if !is_loopback_host(host) {
+                return ProbeOutcome {
+                    healthy: false,
+                    detail: format!("Refusing non-loopback TCP probe host '{host}'"),
+                    latency_ms: 0,
+                };
+            }
+            let addr = format_host_port(host, *port);
             let timeout = Duration::from_millis((*timeout_ms).clamp(100, 15_000));
             match tokio::time::timeout(timeout, TcpStream::connect(&addr)).await {
                 Ok(Ok(_stream)) => ProbeOutcome {
@@ -74,19 +81,26 @@ pub async fn run_probe_once(probe: &ReadinessProbe) -> ProbeOutcome {
                     latency_ms: 0,
                 };
             };
+            if !is_loopback_host(host) {
+                return ProbeOutcome {
+                    healthy: false,
+                    detail: format!("Refusing non-loopback HTTP probe host '{host}'"),
+                    latency_ms: 0,
+                };
+            }
             let port = parsed.port_or_known_default().unwrap_or(80);
             let path = if parsed.query().is_some() {
                 format!("{}?{}", parsed.path(), parsed.query().unwrap_or(""))
             } else {
                 parsed.path().to_string()
             };
-            let addr = format!("{host}:{port}");
+            let addr = format_host_port(host, port);
             let timeout = Duration::from_millis((*timeout_ms).clamp(100, 15_000));
 
             let res = tokio::time::timeout(timeout, async {
                 let mut stream = TcpStream::connect(&addr).await?;
                 let req = format!(
-                    "GET {} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nUser-Agent: DevPanel-Probe/0.1\r\n\r\n",
+                    "GET {} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nUser-Agent: DevPanel-Probe/0.1\r\n\r\n",
                     if path.is_empty() { "/" } else { &path }
                 );
                 stream.write_all(req.as_bytes()).await?;
@@ -166,5 +180,19 @@ pub async fn wait_until_ready(probe: &ReadinessProbe) -> ProbeOutcome {
             return outcome;
         }
         tokio::time::sleep(interval).await;
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let clean = host.trim().trim_matches(|c| c == '[' || c == ']');
+    clean.eq_ignore_ascii_case("localhost") || clean == "127.0.0.1" || clean == "::1"
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    let clean = host.trim().trim_matches(|c| c == '[' || c == ']');
+    if clean.contains(':') {
+        format!("[{clean}]:{port}")
+    } else {
+        format!("{clean}:{port}")
     }
 }

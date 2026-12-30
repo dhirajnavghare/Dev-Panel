@@ -380,9 +380,17 @@ fn render_live_logs(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if danger_button(ui, p, Some(Icon::Trash), "Clear").clicked() {
-                    let _ = app
-                        .engine
-                        .send(EngineCommand::ClearLogs { service_id: None });
+                    if app.log_selected_services.is_empty() {
+                        let _ = app
+                            .engine
+                            .send(EngineCommand::ClearLogs { service_id: None });
+                    } else {
+                        for sid in app.log_selected_services.clone() {
+                            let _ = app.engine.send(EngineCommand::ClearLogs {
+                                service_id: Some(sid),
+                            });
+                        }
+                    }
                     app.merged_logs.clear();
                 }
                 let copy_lbl = if app.is_recently_copied("merged_logs") {

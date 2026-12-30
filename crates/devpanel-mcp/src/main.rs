@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use devpanel_core::config::{AppPaths, ConfigStore};
 use devpanel_core::security::SecretRedactor;
-use devpanel_mcp::{DevPanelMcpServer, build_http_router};
+use devpanel_mcp::{DevPanelMcpServer, build_http_router_with_token_file};
 use rmcp::{ServiceExt, transport::stdio};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -60,7 +60,13 @@ async fn main() -> Result<()> {
         let bearer_token = store
             .load_or_create_mcp_token()
             .context("Failed to load/create per-install MCP bearer token")?;
-        let router = build_http_router(paths.socket_path, port, bearer_token, redactor);
+        let router = build_http_router_with_token_file(
+            paths.socket_path,
+            port,
+            bearer_token,
+            Some(paths.mcp_token_file),
+            redactor,
+        );
         // SECURITY: Strictly bind to IPv4 loopback only. Never expose MCP on 0.0.0.0.
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
         let listener = tokio::net::TcpListener::bind(addr)

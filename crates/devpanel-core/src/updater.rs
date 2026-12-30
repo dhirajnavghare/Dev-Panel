@@ -505,6 +505,9 @@ while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 100 ]; do
   sleep 0.1
   i=$((i + 1))
 done
+if kill -0 "$PID" 2>/dev/null; then
+  exit 1
+fi
 
 if [ -d "$DST" ]; then
   mv "$DST" "$BAK"
@@ -571,6 +574,11 @@ fn curl_download(url: &str, dest: &Path, max_bytes: u64, allow_local_http: bool)
         "=https"
     };
     let mut cmd = Command::new("/usr/bin/curl");
+    if allow_local_http {
+        cmd.args(["--max-redirs", "0"]);
+    } else {
+        cmd.args(["--proto-redir", "=https", "--location"]);
+    }
     cmd.args([
         "--proto",
         proto_arg,
@@ -578,7 +586,6 @@ fn curl_download(url: &str, dest: &Path, max_bytes: u64, allow_local_http: bool)
         "--fail",
         "--silent",
         "--show-error",
-        "--location",
         "--max-time",
         "120",
         "--max-filesize",
@@ -642,7 +649,9 @@ pub fn file_sha256_hex(path: &Path) -> Result<(String, u64)> {
 
 /// Writes an empty helper file cleanly (used in tests and manifest writers).
 pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = parent.join(format!(".{fname}.{}.tmp", uuid::Uuid::new_v4().simple()));
     let mut f = File::create(&tmp)?;
     f.write_all(bytes)?;
     f.sync_all()?;

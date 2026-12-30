@@ -410,8 +410,21 @@ pub fn start_system_service(def: &SystemServiceDef) -> Result<String> {
             {
                 return Ok(format!("Started LaunchAgent {label}"));
             }
-            // Otherwise bootstrap from user plist path if present.
+            // Otherwise bootstrap from user plist path if present and valid.
             if let Some(ref plist_path) = def.plist_path {
+                let is_plist_ext = plist_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("plist"));
+                let is_regular = fs::symlink_metadata(plist_path)
+                    .map(|m| m.file_type().is_file())
+                    .unwrap_or(false);
+                if !is_plist_ext || !is_regular {
+                    return Err(DevPanelError::Security(format!(
+                        "Refusing to bootstrap LaunchAgent from invalid plist path '{}'",
+                        plist_path.display()
+                    )));
+                }
                 let domain = format!("gui/{uid}");
                 let out = Command::new("/bin/launchctl")
                     .args(["bootstrap", &domain, &plist_path.to_string_lossy()])
@@ -554,6 +567,7 @@ fn find_brew_binary() -> &'static str {
 
 fn validate_formula_name(name: &str) -> Result<()> {
     if name.is_empty()
+        || name.starts_with('-')
         || !name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '@' | '.'))
@@ -567,6 +581,7 @@ fn validate_formula_name(name: &str) -> Result<()> {
 
 fn validate_launchd_label(label: &str) -> Result<()> {
     if label.is_empty()
+        || label.starts_with('-')
         || label.contains("..")
         || !label
             .chars()

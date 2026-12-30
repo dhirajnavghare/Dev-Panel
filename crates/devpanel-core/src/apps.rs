@@ -277,16 +277,36 @@ pub fn uninstall_to_trash_in_home(
             "Explicit confirmation is required before moving an application to Trash.".into(),
         ));
     }
-    if include_app_bundle && app.is_system_app {
-        return Err(DevPanelError::Security(
-            "Refusing to remove a built-in macOS system application.".into(),
-        ));
+    if include_app_bundle {
+        let is_bundle = app.path.extension().and_then(|e| e.to_str()) == Some("app");
+        let under_system = app.path.starts_with("/System");
+        if app.is_system_app || !is_bundle || under_system {
+            return Err(DevPanelError::Security(
+                "Refusing to remove a built-in macOS system application or non-.app path.".into(),
+            ));
+        }
     }
     let lib_root = home.join("Library");
-    // Validate all leftover paths strictly before trashing anything.
+    let canon_lib = lib_root
+        .canonicalize()
+        .map_err(|source| DevPanelError::IoPath {
+            path: lib_root.clone(),
+            source,
+        })?;
+    // Validate all leftover paths strictly before trashing anything (must be >= 2 levels under ~/Library).
     let mut safe_leftovers = Vec::with_capacity(selected_leftovers.len());
     for path in selected_leftovers {
         let safe = crate::security::path_safety::resolve_within_root(&lib_root, path)?;
+        let depth = safe
+            .strip_prefix(&canon_lib)
+            .map(|rel| rel.components().count())
+            .unwrap_or(0);
+        if depth < 2 {
+            return Err(DevPanelError::Security(format!(
+                "Refusing to trash top-level Library directory: '{}'",
+                safe.display()
+            )));
+        }
         safe_leftovers.push(safe);
     }
     let mut moved = 0usize;
@@ -344,5 +364,12 @@ mod tests {
             home,
         );
         assert!(err.is_err());
+
+        // Refuse depth < 2 under ~/Library/ (e.g., ~/Library/Preferences itself).
+        assert!(uninstall_to_trash_in_home(&app, &[prefs], false, true, home).is_err());
+        // Refuse app bundle without .app extension.
+        let mut bad_app = app.clone();
+        bad_app.path = home.join("NotABundle");
+        assert!(uninstall_to_trash_in_home(&bad_app, &[], true, false, home).is_err());
     }
 }

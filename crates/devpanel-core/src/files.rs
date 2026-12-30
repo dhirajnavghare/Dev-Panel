@@ -399,7 +399,7 @@ pub fn breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
 pub fn create_file(dir: &Path, name: &str) -> Result<PathBuf> {
     let clean = validate_entry_name(name)?;
     let target = dir.join(clean);
-    if target.exists() {
+    if fs::symlink_metadata(&target).is_ok() {
         return Err(DevPanelError::AlreadyExists(target.display().to_string()));
     }
     fs::write(&target, b"").map_err(|source| DevPanelError::IoPath {
@@ -412,7 +412,7 @@ pub fn create_file(dir: &Path, name: &str) -> Result<PathBuf> {
 pub fn create_dir(dir: &Path, name: &str) -> Result<PathBuf> {
     let clean = validate_entry_name(name)?;
     let target = dir.join(clean);
-    if target.exists() {
+    if fs::symlink_metadata(&target).is_ok() {
         return Err(DevPanelError::AlreadyExists(target.display().to_string()));
     }
     fs::create_dir(&target).map_err(|source| DevPanelError::IoPath {
@@ -431,7 +431,12 @@ pub fn rename_item(path: &Path, new_name: &str) -> Result<PathBuf> {
     if target == path {
         return Ok(target);
     }
-    if target.exists() {
+    let case_only_same_file = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .zip(target.file_name().and_then(|n| n.to_str()))
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    if !case_only_same_file && fs::symlink_metadata(&target).is_ok() {
         return Err(DevPanelError::AlreadyExists(target.display().to_string()));
     }
     fs::rename(path, &target).map_err(|source| DevPanelError::IoPath {
@@ -499,8 +504,12 @@ pub fn copy_items_to_dir(sources: &[PathBuf], dest_dir: &Path) -> Result<Vec<Pat
                 n += 1;
             };
         }
-        // Prevent copying a directory into its own descendant.
-        if src.is_dir() && dest_dir.starts_with(src) {
+        // Prevent copying a directory into its own descendant (canonicalized against symlinks).
+        let canon_src = src.canonicalize().unwrap_or_else(|_| src.clone());
+        let canon_dest = dest_dir
+            .canonicalize()
+            .unwrap_or_else(|_| dest_dir.to_owned());
+        if canon_src.is_dir() && canon_dest.starts_with(&canon_src) {
             return Err(DevPanelError::Validation(
                 "Cannot copy a folder into itself".into(),
             ));
@@ -513,11 +522,15 @@ pub fn copy_items_to_dir(sources: &[PathBuf], dest_dir: &Path) -> Result<Vec<Pat
 
 pub fn move_items_to_dir(sources: &[PathBuf], dest_dir: &Path) -> Result<Vec<PathBuf>> {
     let mut moved = Vec::new();
+    let canon_dest = dest_dir
+        .canonicalize()
+        .unwrap_or_else(|_| dest_dir.to_owned());
     for src in sources {
         let name = src
             .file_name()
             .ok_or_else(|| DevPanelError::Validation("Source has no file name".into()))?;
-        if src.is_dir() && dest_dir.starts_with(src) {
+        let canon_src = src.canonicalize().unwrap_or_else(|_| src.clone());
+        if canon_src.is_dir() && canon_dest.starts_with(&canon_src) {
             return Err(DevPanelError::Validation(
                 "Cannot move a folder into itself".into(),
             ));
@@ -690,6 +703,20 @@ mod tests {
 
         assert!(rename_item(&renamed, "../escape").is_err());
         assert!(validate_entry_name("a/b").is_err());
+
+        // Case-only rename must succeed (APFS/case-insensitive safe).
+        let case_renamed = rename_item(&renamed, "Greet World.rs").unwrap();
+        assert_eq!(
+            case_renamed.file_name().and_then(|n| n.to_str()),
+            Some("Greet World.rs")
+        );
+
+        #[cfg(unix)]
+        {
+            let dangling = dir.join("dangling.txt");
+            std::os::unix::fs::symlink(tmp.path().join("missing-target.txt"), &dangling).unwrap();
+            assert!(create_file(&dir, "dangling.txt").is_err());
+        }
     }
 
     #[test]

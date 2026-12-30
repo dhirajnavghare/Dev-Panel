@@ -186,7 +186,7 @@ impl UserEnvOverrides {
 
     /// Generates an explicit POSIX-safe shell-export preview block before writing anywhere.
     /// Uses single-quoting so `$`, backticks, quotes, and command substitution cannot execute.
-    pub fn preview_shell_block(&self) -> String {
+    pub fn preview_shell_block(&self) -> Result<String> {
         let mut lines = vec!["# >>> DevPanel managed environment >>>".to_string()];
         if !self.path_prepend.is_empty() {
             let joined = self.path_prepend.join(":");
@@ -194,11 +194,12 @@ impl UserEnvOverrides {
             lines.push(format!("export PATH={quoted}:\"$PATH\""));
         }
         for (k, v) in &self.vars {
+            validate_env_key(k)?;
             let quoted = shell_single_quote(v);
             lines.push(format!("export {k}={quoted}"));
         }
         lines.push("# <<< DevPanel managed environment <<<".to_string());
-        lines.join("\n")
+        Ok(lines.join("\n"))
     }
 }
 
@@ -237,8 +238,39 @@ pub fn write_shell_block_with_backup(
         ));
     }
     std::fs::create_dir_all(backups_dir)?;
-    let existing = std::fs::read_to_string(profile_path).unwrap_or_default();
-    let stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S");
+    // Validate block and keys before touching anything.
+    let block = overrides.preview_shell_block()?;
+    // Refuse overwriting a symlinked profile directly so we never replace a dotfiles symlink.
+    if let Ok(meta) = std::fs::symlink_metadata(profile_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(DevPanelError::Security(format!(
+            "Refusing to overwrite symlinked shell profile '{}'. Edit its target file directly.",
+            profile_path.display()
+        )));
+    }
+    let (existing, mode) = match std::fs::read_to_string(profile_path) {
+        Ok(text) => {
+            #[cfg(unix)]
+            let m = {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::metadata(profile_path)
+                    .map(|md| md.permissions().mode() & 0o777)
+                    .unwrap_or(0o600)
+            };
+            #[cfg(not(unix))]
+            let m = 0o600;
+            (text, m)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), 0o600),
+        Err(e) => {
+            return Err(DevPanelError::IoPath {
+                path: profile_path.to_owned(),
+                source: e,
+            });
+        }
+    };
+    let stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S_%f");
     let fname = profile_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -248,7 +280,6 @@ pub fn write_shell_block_with_backup(
 
     let start_marker = "# >>> DevPanel managed environment >>>";
     let end_marker = "# <<< DevPanel managed environment <<<";
-    let block = overrides.preview_shell_block();
     let next = if let (Some(s), Some(e)) = (existing.find(start_marker), existing.find(end_marker))
         && e >= s
     {
@@ -259,7 +290,7 @@ pub fn write_shell_block_with_backup(
     } else {
         format!("{}\n\n{block}\n", existing.trim_end())
     };
-    atomic_write_file(profile_path, next.as_bytes(), 0o600)?;
+    atomic_write_file(profile_path, next.as_bytes(), mode)?;
     Ok(backup_path)
 }
 
@@ -323,7 +354,7 @@ mod tests {
         // Verify shell command substitution chars are safely single-quoted.
         ov.vars
             .insert("SAFE".into(), "$(whoami) `id` 'quoted'\nINJECT".into());
-        let preview = ov.preview_shell_block();
+        let preview = ov.preview_shell_block().unwrap();
         assert!(preview.contains("export SAFE='$(whoami) `id` '\\''quoted'\\''INJECT'"));
 
         let mut l = BTreeMap::new();
@@ -333,5 +364,23 @@ mod tests {
         let rows = compare_env_maps(&l, &r);
         assert!(rows[0].differs);
         assert_eq!(rows[0].left_display, "••••••••");
+
+        // Reject invalid env keys in preview.
+        let mut bad = UserEnvOverrides::default();
+        bad.vars.insert("BAD;KEY".into(), "x".into());
+        assert!(bad.preview_shell_block().is_err());
+
+        // Reject non-UTF-8 profile instead of overwriting it.
+        let non_utf8 = tmp.path().join(".bashrc");
+        std::fs::write(&non_utf8, [0xffu8, 0xfe, 0x80]).unwrap();
+        assert!(write_shell_block_with_backup(&non_utf8, &backups, &ov, true).is_err());
+
+        // Reject symlinked shell profile.
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join(".zshrc_link");
+            std::os::unix::fs::symlink(&profile, &link).unwrap();
+            assert!(write_shell_block_with_backup(&link, &backups, &ov, true).is_err());
+        }
     }
 }

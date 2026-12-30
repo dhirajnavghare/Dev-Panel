@@ -174,9 +174,11 @@ pub fn build_lan_activation_plan(
                 }
             }
             Some(StackKind::PhpBuiltin) => {
-                for i in 0..args.len().saturating_sub(1) {
-                    if args[i] == "-S" {
+                for i in 0..args.len() {
+                    if args[i] == "-S" && i + 1 < args.len() {
                         args[i + 1] = format!("0.0.0.0:{port}");
+                    } else if args[i].starts_with("-S") && args[i].len() > 2 {
+                        args[i] = format!("-S0.0.0.0:{port}");
                     }
                 }
             }
@@ -188,12 +190,50 @@ pub fn build_lan_activation_plan(
                     if arg.starts_with("--server.address=") {
                         *arg = "--server.address=0.0.0.0".to_string();
                         replaced = true;
+                    } else if let Some(rest) = arg.strip_prefix("-Dspring-boot.run.arguments=") {
+                        if rest.contains("--server.address=") {
+                            let merged = rest
+                                .split_whitespace()
+                                .map(|tok| {
+                                    if tok.starts_with("--server.address=") {
+                                        "--server.address=0.0.0.0"
+                                    } else {
+                                        tok
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            *arg = format!("-Dspring-boot.run.arguments={merged}");
+                        } else {
+                            *arg = format!(
+                                "-Dspring-boot.run.arguments={rest} --server.address=0.0.0.0"
+                            );
+                        }
+                        replaced = true;
+                    } else if let Some(rest) = arg.strip_prefix("--args=") {
+                        if rest.contains("--server.address=") {
+                            let merged = rest
+                                .split_whitespace()
+                                .map(|tok| {
+                                    if tok.starts_with("--server.address=") {
+                                        "--server.address=0.0.0.0"
+                                    } else {
+                                        tok
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            *arg = format!("--args={merged}");
+                        } else {
+                            *arg = format!("--args={rest} --server.address=0.0.0.0");
+                        }
+                        replaced = true;
                     }
                 }
                 if !replaced {
                     if svc.command.contains("mvn") {
                         args.push("-Dspring-boot.run.arguments=--server.address=0.0.0.0".into());
-                    } else {
+                    } else if svc.command.contains("gradle") {
                         args.push("--args=--server.address=0.0.0.0".into());
                     }
                 }
@@ -210,7 +250,12 @@ pub fn build_lan_activation_plan(
                 let target = format!("0.0.0.0:{port}");
                 let mut replaced = false;
                 for arg in &mut args {
-                    if arg.starts_with("127.0.0.1:") || arg.starts_with("localhost:") {
+                    if arg.starts_with("127.0.0.1:")
+                        || arg.starts_with("localhost:")
+                        || (!arg.is_empty()
+                            && arg.chars().all(|c| c.is_ascii_digit())
+                            && arg.parse::<u16>().is_ok())
+                    {
                         *arg = target.clone();
                         replaced = true;
                     }
@@ -267,10 +312,10 @@ fn ensure_passthrough_separator(command: &str, args: &mut Vec<String>) {
 fn replace_or_push_flag(args: &mut Vec<String>, flag: &str, value: &str) {
     for i in 0..args.len() {
         if args[i] == flag {
-            if i + 1 < args.len() {
+            if i + 1 < args.len() && !args[i + 1].starts_with('-') {
                 args[i + 1] = value.to_string();
             } else {
-                args.push(value.to_string());
+                args.insert(i + 1, value.to_string());
             }
             return;
         }
@@ -302,4 +347,82 @@ fn detect_existing_bind_host(args: &[String]) -> Option<String> {
         }
     }
     Some("127.0.0.1".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{CommandSource, ServiceLanConfig};
+    use std::path::PathBuf;
+
+    fn make_svc(stack: StackKind, command: &str, args: Vec<&str>, port: u16) -> ServiceConfig {
+        ServiceConfig {
+            id: "s1".into(),
+            project_id: "p1".into(),
+            name: "svc".into(),
+            cwd: PathBuf::from("/tmp"),
+            command: command.into(),
+            args: args.into_iter().map(str::to_string).collect(),
+            use_shell: false,
+            env: BTreeMap::new(),
+            env_file: None,
+            port: Some(port),
+            url: None,
+            stack: Some(stack),
+            depends_on: vec![],
+            readiness_probe: None,
+            restart_policy: Default::default(),
+            auto_open_browser: false,
+            color_hint: None,
+            lan_config: ServiceLanConfig {
+                supported: true,
+                ..Default::default()
+            },
+            source: CommandSource::default(),
+            approval: Default::default(),
+        }
+    }
+
+    #[test]
+    fn lan_plan_merges_spring_args_handles_php_compact_and_django_bare_port() {
+        let spring = make_svc(
+            StackKind::SpringBoot,
+            "./mvnw",
+            vec![
+                "spring-boot:run",
+                "-Dspring-boot.run.arguments=--server.port=9090",
+            ],
+            9090,
+        );
+        let plan = build_lan_activation_plan(&spring, true, true, Some("192.168.1.10")).unwrap();
+        assert_eq!(
+            plan.modified_args
+                .iter()
+                .filter(|a| a.starts_with("-Dspring-boot.run.arguments="))
+                .count(),
+            1
+        );
+        assert!(
+            plan.modified_args
+                .iter()
+                .any(|a| a.contains("--server.port=9090") && a.contains("--server.address=0.0.0.0"))
+        );
+
+        let php = make_svc(StackKind::PhpBuiltin, "php", vec!["-S127.0.0.1:8080"], 8080);
+        let php_plan = build_lan_activation_plan(&php, true, true, Some("192.168.1.10")).unwrap();
+        assert!(php_plan.modified_args.contains(&"-S0.0.0.0:8080".into()));
+
+        let django = make_svc(
+            StackKind::Django,
+            "python3",
+            vec!["manage.py", "runserver", "8000"],
+            8000,
+        );
+        let dj_plan = build_lan_activation_plan(&django, true, true, Some("192.168.1.10")).unwrap();
+        assert!(dj_plan.modified_args.contains(&"0.0.0.0:8000".into()));
+
+        let mut args = vec!["--host".into(), "--debug".into()];
+        replace_or_push_flag(&mut args, "--host", "0.0.0.0");
+        assert_eq!(args, vec!["--host", "0.0.0.0", "--debug"]);
+    }
 }
