@@ -308,6 +308,8 @@ pub enum StackKind {
     NodeBun,
     NextJs,
     Vite,
+    Expo,
+    ReactNative,
     PhpBuiltin,
     Laravel,
     LaravelQueue,
@@ -330,6 +332,8 @@ impl StackKind {
             StackKind::NodeBun => "Node.js (bun)",
             StackKind::NextJs => "Next.js",
             StackKind::Vite => "Vite",
+            StackKind::Expo => "Expo (React Native)",
+            StackKind::ReactNative => "React Native",
             StackKind::PhpBuiltin => "PHP",
             StackKind::Laravel => "Laravel",
             StackKind::LaravelQueue => "Laravel Queue",
@@ -339,6 +343,10 @@ impl StackKind {
             StackKind::DockerCompose => "Docker Compose",
             StackKind::Custom(name) => name.as_str(),
         }
+    }
+
+    pub fn is_mobile_metro(&self) -> bool {
+        matches!(self, StackKind::Expo | StackKind::ReactNative)
     }
 }
 

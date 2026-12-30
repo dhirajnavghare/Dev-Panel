@@ -54,6 +54,9 @@ pub enum EngineCommand {
     AddProjectFolder {
         path: PathBuf,
     },
+    RedetectProject {
+        project_id: String,
+    },
     RemoveProject {
         project_id: String,
     },
@@ -515,6 +518,105 @@ async fn handle_command(state: &Arc<EngineState>, cmd: EngineCommand) {
             refresh_ports(state).await;
             let docker = detect_docker_status().await;
             *state.docker.write().await = docker;
+            push_snapshot(state).await;
+        }
+        EngineCommand::RedetectProject { project_id } => {
+            let Some(existing) = state
+                .bundle
+                .read()
+                .await
+                .projects
+                .projects
+                .iter()
+                .find(|p| p.id == project_id)
+                .cloned()
+            else {
+                send_toast(state, "Project not found.".into(), true).await;
+                return;
+            };
+            let (detectors, actions) = {
+                let b = state.bundle.read().await;
+                let mut dets = b.detectors.detectors.clone();
+                dets.extend(state.registry.contributed_detectors());
+                let mut acts = b.actions.actions.clone();
+                acts.extend(state.registry.contributed_actions());
+                (dets, acts)
+            };
+            let path_clone = existing.root_path.clone();
+            let pid_clone = project_id.clone();
+            let Ok(rep) = tokio::task::spawn_blocking(move || {
+                detect_project(&path_clone, &pid_clone, &detectors, &actions)
+            })
+            .await
+            else {
+                send_toast(state, "Stack re-detection task failed.".into(), true).await;
+                return;
+            };
+
+            let mut added_actions = 0usize;
+            let mut updated_services = 0usize;
+            let mut b = state.bundle.write().await;
+            if let Some(proj) = b.projects.projects.iter_mut().find(|p| p.id == project_id) {
+                proj.detected_stacks = rep.stacks;
+                for ef in rep.env_files {
+                    if !proj.env_files.contains(&ef) {
+                        proj.env_files.push(ef);
+                    }
+                }
+                for det_svc in rep.services {
+                    if let Some(cur) = proj.services.iter_mut().find(|s| {
+                        s.cwd == det_svc.cwd
+                            && s.command == det_svc.command
+                            && s.args == det_svc.args
+                    }) {
+                        let mut touched = false;
+                        if cur.stack != det_svc.stack
+                            && det_svc
+                                .stack
+                                .as_ref()
+                                .is_some_and(crate::models::StackKind::is_mobile_metro)
+                        {
+                            cur.stack = det_svc.stack.clone();
+                            touched = true;
+                        }
+                        if cur.port.is_none() && det_svc.port.is_some() {
+                            cur.port = det_svc.port;
+                            touched = true;
+                        }
+                        if cur.url.is_none() && det_svc.url.is_some() {
+                            cur.url = det_svc.url.clone();
+                            touched = true;
+                        }
+                        if touched {
+                            updated_services += 1;
+                        }
+                    } else if !proj.services.iter().any(|s| s.name == det_svc.name) {
+                        proj.services.push(det_svc);
+                        updated_services += 1;
+                    }
+                }
+                for det_act in rep.actions {
+                    let exists = proj.custom_actions.iter().any(|a| {
+                        a.name.eq_ignore_ascii_case(&det_act.name)
+                            || (a.command == det_act.command && a.args == det_act.args)
+                    });
+                    if !exists {
+                        proj.custom_actions.push(det_act);
+                        added_actions += 1;
+                    }
+                }
+                proj.updated_at = chrono::Utc::now();
+                let _ = state.store.save_projects(&b.projects);
+            }
+            drop(b);
+            send_toast(
+                state,
+                format!(
+                    "Re-detected stack: updated {updated_services} service(s), added {added_actions} action(s) (review & approve before running)."
+                ),
+                false,
+            )
+            .await;
             push_snapshot(state).await;
         }
         EngineCommand::AddProjectFolder { path } => {

@@ -766,6 +766,20 @@ fn render_projects_workspace(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                         project_id: project.id.clone(),
                     });
                 }
+                if icon_button(
+                    ui,
+                    p,
+                    Icon::Refresh,
+                    "Re-detect stack, ports & quick actions",
+                    None,
+                )
+                .clicked()
+                {
+                    app.expo_info_cache.remove(&project.id);
+                    let _ = app.engine.send(EngineCommand::RedetectProject {
+                        project_id: project.id.clone(),
+                    });
+                }
                 if icon_button(ui, p, Icon::Terminal, "Open Terminal here", None).clicked() {
                     let _ = devpanel_core::macos_native::open_in_terminal(&project.root_path);
                 }
@@ -913,6 +927,17 @@ fn render_projects_workspace(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
     });
 
     ui.add_space(SPACE_MD);
+
+    // Dedicated React Native / Expo Mobile Dev & Live QR Card
+    let expo_info = app
+        .expo_info_cache
+        .entry(project.id.clone())
+        .or_insert_with(|| devpanel_core::expo::inspect_expo_project(&project.root_path))
+        .clone();
+    if let Some(info) = expo_info {
+        render_expo_dev_card(app, ui, p, &project, &info, &snap);
+        ui.add_space(SPACE_MD);
+    }
 
     // Project services list
     section_header(
@@ -1082,6 +1107,309 @@ fn render_projects_workspace(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
             }
         });
     }
+}
+
+fn render_expo_dev_card(
+    app: &mut DevPanelApp,
+    ui: &mut Ui,
+    p: &Palette,
+    project: &Project,
+    info: &devpanel_core::expo::ExpoProjectInfo,
+    snap: &devpanel_core::runtime::EngineSnapshot,
+) {
+    let metro_svc = project
+        .services
+        .iter()
+        .find(|s| {
+            s.stack
+                .as_ref()
+                .is_some_and(devpanel_core::models::StackKind::is_mobile_metro)
+                || s.name.contains("start")
+                || s.args.iter().any(|a| a == "start")
+        })
+        .cloned();
+    let metro_status = metro_svc
+        .as_ref()
+        .and_then(|s| snap.statuses.get(&s.id))
+        .cloned();
+    let is_running = metro_status
+        .as_ref()
+        .is_some_and(|st| st.lifecycle.is_active());
+    let port = metro_svc.as_ref().and_then(|s| s.port).unwrap_or(8081);
+    let needs_upgrade = !project
+        .detected_stacks
+        .iter()
+        .any(devpanel_core::models::StackKind::is_mobile_metro)
+        || metro_svc.as_ref().is_some_and(|s| s.port.is_none());
+
+    let svc_logs: Vec<_> = metro_svc
+        .as_ref()
+        .map(|s| {
+            app.expo_logs
+                .iter()
+                .filter(|e| e.service_id == s.id)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let parsed = devpanel_core::expo::extract_metro_urls(&svc_logs);
+    let lan_ip = snap.lan_ip.clone();
+    let expo_qr_url = parsed
+        .tunnel_url
+        .clone()
+        .or(parsed.expo_url.clone())
+        .or_else(|| {
+            metro_status
+                .as_ref()
+                .and_then(|st| st.active_url.clone())
+                .filter(|u| u.starts_with("exp://") || u.starts_with("exp+"))
+        })
+        .or_else(|| lan_ip.as_deref().map(|ip| info.expo_go_lan_url(ip, port)))
+        .unwrap_or_else(|| info.expo_go_local_url(port));
+    let http_url = parsed
+        .web_url
+        .clone()
+        .or(parsed.http_url.clone())
+        .unwrap_or_else(|| format!("http://localhost:{port}"));
+    let active_qr_url = if app.expo_qr_show_http {
+        http_url.clone()
+    } else {
+        expo_qr_url.clone()
+    };
+    let is_loopback_qr = active_qr_url.contains("127.0.0.1") || active_qr_url.contains("localhost");
+
+    card(p).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(if info.is_expo {
+                    "Expo / Metro Mobile Dev"
+                } else {
+                    "React Native Metro Dev"
+                })
+                .size(TEXT_SECTION)
+                .strong()
+                .color(p.text_primary),
+            );
+            if let Some(ref sdk) = info.sdk_version {
+                status_badge(ui, Icon::Layers, &format!("Expo {sdk}"), p.accent);
+            }
+            if let Some(ref rnv) = info.react_native_version {
+                status_badge(ui, Icon::Cpu, &format!("RN {rnv}"), p.info);
+            }
+            if info.has_expo_router {
+                status_badge(ui, Icon::ExternalLink, "expo-router", p.text_muted);
+            }
+            if info.has_eas_json {
+                status_badge(ui, Icon::Shield, "EAS", p.text_muted);
+            }
+            if info.has_ios_dir {
+                status_badge(ui, Icon::Monitor, "ios/", p.text_muted);
+            }
+            if info.has_android_dir {
+                status_badge(ui, Icon::HardDrive, "android/", p.text_muted);
+            }
+            status_badge(ui, Icon::Ports, &format!(":{port}"), p.info);
+        });
+
+        if needs_upgrade {
+            ui.add_space(SPACE_XS);
+            subtle_panel(p).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    draw_icon(ui, Icon::Info, 14.0, p.warn);
+                    ui.label(
+                        RichText::new(
+                            "This project was registered as generic Node.js. Upgrade to add port 8081, Expo QR mode, iOS/Android, Clear Cache, Tunnel, and Doctor actions.",
+                        )
+                        .size(TEXT_META)
+                        .color(p.text_secondary),
+                    );
+                    if primary_button(ui, p, Some(Icon::Refresh), "Upgrade to Expo Setup").clicked()
+                    {
+                        let _ = app.engine.send(EngineCommand::RedetectProject {
+                            project_id: project.id.clone(),
+                        });
+                    }
+                });
+            });
+        }
+
+        ui.add_space(SPACE_SM);
+        ui.horizontal_top(|ui| {
+            // Left: Crisp vector QR code rendered on white quiet zone
+            if let Ok(qr) = devpanel_core::lan::QrMatrix::generate(&active_qr_url) {
+                let module_px = (128.0 / qr.size as f32).clamp(2.5, 5.5);
+                let quiet = 3;
+                let total_px = (qr.size + quiet * 2) as f32 * module_px;
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(total_px, total_px), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 8.0, egui::Color32::WHITE);
+                for y in 0..qr.size {
+                    for x in 0..qr.size {
+                        if qr.is_dark(x, y) {
+                            let cell = egui::Rect::from_min_size(
+                                rect.min
+                                    + egui::vec2(
+                                        (x + quiet) as f32 * module_px,
+                                        (y + quiet) as f32 * module_px,
+                                    ),
+                                egui::vec2(module_px, module_px),
+                            );
+                            ui.painter().rect_filled(cell, 0.0, egui::Color32::BLACK);
+                        }
+                    }
+                }
+            }
+
+            ui.add_space(SPACE_MD);
+
+            // Right: URL mode, scan instructions, and one-click mobile controls
+            ui.vertical(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    segmented_tabs(
+                        ui,
+                        p,
+                        &mut app.expo_qr_show_http,
+                        &[
+                            (false, Icon::QrCode, "Expo Go (exp://)"),
+                            (true, Icon::ExternalLink, "Metro HTTP"),
+                        ],
+                    );
+                    if parsed.tunnel_url.is_some() {
+                        status_badge(ui, Icon::Check, "Live Tunnel URL", p.ok);
+                    } else if parsed.expo_url.is_some() {
+                        status_badge(ui, Icon::Check, "Live Metro URL", p.ok);
+                    }
+                });
+                ui.add_space(SPACE_XS);
+                ui.label(
+                    RichText::new(&active_qr_url)
+                        .monospace()
+                        .strong()
+                        .size(TEXT_BODY)
+                        .color(p.text_primary),
+                );
+                let hint = if is_loopback_qr && !app.expo_qr_show_http {
+                    "Showing localhost URL — click 'Expose LAN QR' below so a physical phone can connect."
+                } else if info.is_expo {
+                    "Scan with Camera (iOS) or Expo Go (Android) while on the same Wi-Fi network."
+                } else {
+                    "Connect your device on the same Wi-Fi or use Simulator/Emulator below."
+                };
+                ui.label(
+                    RichText::new(hint)
+                        .size(TEXT_CAPTION)
+                        .color(if is_loopback_qr && !app.expo_qr_show_http {
+                            p.warn
+                        } else {
+                            p.text_muted
+                        }),
+                );
+                if let Some(ref scheme) = info.scheme {
+                    ui.label(
+                        RichText::new(format!("Deep-link scheme: {scheme}://"))
+                            .monospace()
+                            .size(TEXT_CAPTION)
+                            .color(p.text_muted),
+                    );
+                }
+                ui.add_space(SPACE_SM);
+                ui.horizontal_wrapped(|ui| {
+                    let c_lbl = if app.is_recently_copied("expo_qr_copy") {
+                        "Copied!"
+                    } else {
+                        "Copy URL"
+                    };
+                    if secondary_button(ui, p, Some(Icon::Copy), c_lbl).clicked() {
+                        app.copy_with_feedback(
+                            ui.ctx(),
+                            "expo_qr_copy",
+                            active_qr_url.clone(),
+                            "Copied Expo/Metro URL.",
+                        );
+                    }
+                    if is_running
+                        && secondary_button(ui, p, Some(Icon::Restart), "Reload App").clicked()
+                    {
+                        let tx = app.bg_toast_tx.clone();
+                        std::thread::spawn(move || match devpanel_core::expo::metro_http_reload(port) {
+                            Ok(()) => {
+                                let _ = tx.send(("Sent reload signal to Metro.".into(), false));
+                            }
+                            Err(e) => {
+                                let _ = tx.send((e.to_string(), true));
+                            }
+                        });
+                    }
+                    if secondary_button(ui, p, Some(Icon::Monitor), "iOS Simulator").clicked() {
+                        let sim_url = info.expo_go_local_url(port);
+                        let tx = app.bg_toast_tx.clone();
+                        std::thread::spawn(move || {
+                            match devpanel_core::expo::open_expo_in_ios_simulator(&sim_url) {
+                                Ok(()) => {
+                                    let _ = tx.send(("Opened in iOS Simulator.".into(), false));
+                                }
+                                Err(e) => {
+                                    let _ = tx.send((e.to_string(), true));
+                                }
+                            }
+                        });
+                    }
+                    if secondary_button(ui, p, Some(Icon::HardDrive), "Android Emulator").clicked()
+                    {
+                        let emu_url = info.expo_go_local_url(port);
+                        let tx = app.bg_toast_tx.clone();
+                        std::thread::spawn(move || {
+                            match devpanel_core::expo::open_expo_in_android_emulator(port, &emu_url)
+                            {
+                                Ok(()) => {
+                                    let _ = tx.send((
+                                        "Opened in Android Emulator (adb reverse set).".into(),
+                                        false,
+                                    ));
+                                }
+                                Err(e) => {
+                                    let _ = tx.send((e.to_string(), true));
+                                }
+                            }
+                        });
+                    }
+                    if secondary_button(ui, p, Some(Icon::ExternalLink), "Open Metro").clicked()
+                        && let Err(e) = devpanel_core::macos_native::open_url(&http_url)
+                    {
+                        app.push_toast(e.to_string(), true);
+                    }
+                    if let Some(ref svc) = metro_svc {
+                        if secondary_button(ui, p, Some(Icon::Logs), "Metro Logs").clicked() {
+                            app.drawer_open = true;
+                            app.drawer_tab = DrawerTab::ServiceLogs;
+                            app.drawer_service_id = Some(svc.id.clone());
+                        }
+                        if metro_status.as_ref().is_some_and(|st| st.lan_active) {
+                            if secondary_button(ui, p, Some(Icon::Shield), "Restore Local")
+                                .clicked()
+                            {
+                                let _ =
+                                    app.engine.send(EngineCommand::RestoreLocalhostForService {
+                                        service_id: svc.id.clone(),
+                                    });
+                            }
+                        } else if primary_button(ui, p, Some(Icon::QrCode), "Expose LAN QR")
+                            .clicked()
+                        {
+                            app.lan_modal = Some(LanConfirmState {
+                                service_id: svc.id.clone(),
+                                service_name: svc.name.clone(),
+                                port,
+                                lan_ip: lan_ip.clone().unwrap_or_else(|| "unavailable".into()),
+                                active_plan: None,
+                                qr: None,
+                            });
+                        }
+                    }
+                });
+            });
+        });
+    });
 }
 
 pub fn render_service_row(

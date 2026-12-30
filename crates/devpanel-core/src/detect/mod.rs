@@ -560,13 +560,21 @@ fn detect_node_workspace(
             })
         };
 
+        let is_expo = crate::expo::inspect_expo_project(&dir).is_some_and(|i| i.is_expo);
+        let is_react_native = !is_expo && deps_contains("react-native");
         let is_next = deps_contains("next");
         let is_vite = deps_contains("vite")
             || dir.join("vite.config.ts").is_file()
             || dir.join("vite.config.js").is_file()
             || dir.join("vite.config.mjs").is_file();
 
-        let svc_stack = if is_next {
+        let svc_stack = if is_expo {
+            stacks.push(StackKind::Expo);
+            StackKind::Expo
+        } else if is_react_native {
+            stacks.push(StackKind::ReactNative);
+            StackKind::ReactNative
+        } else if is_next {
             stacks.push(StackKind::NextJs);
             StackKind::NextJs
         } else if is_vite {
@@ -590,13 +598,16 @@ fn detect_node_workspace(
                     .get(script_name)
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let default_port = extract_port_from_script(script_body).or(if is_next {
-                    Some(3000)
-                } else if is_vite {
-                    Some(5173)
-                } else {
-                    None
-                });
+                let default_port =
+                    extract_port_from_script(script_body).or(if is_expo || is_react_native {
+                        Some(8081)
+                    } else if is_next {
+                        Some(3000)
+                    } else if is_vite {
+                        Some(5173)
+                    } else {
+                        None
+                    });
                 let args = match pm_bin {
                     "npm" | "bun" => vec!["run".into(), script_name.into()],
                     _ => vec![script_name.into()],
@@ -662,6 +673,138 @@ fn detect_node_workspace(
                     Some(dir.clone()),
                     false,
                 ));
+            }
+            if dir == root && (is_expo || is_react_native) {
+                let push_script =
+                    |acts: &mut Vec<CustomAction>, script: &str, title: &str, desc: &str| {
+                        if scripts.contains_key(script) {
+                            let args: Vec<&str> = match pm_bin {
+                                "npm" | "bun" => vec!["run", script],
+                                _ => vec![script],
+                            };
+                            acts.push(repo_action(
+                                title,
+                                desc,
+                                pm_bin,
+                                &args,
+                                svc_stack.clone(),
+                                Some(dir.clone()),
+                                false,
+                            ));
+                        }
+                    };
+                push_script(
+                    actions,
+                    "typecheck",
+                    "Typecheck",
+                    "Run TypeScript type check",
+                );
+                push_script(
+                    actions,
+                    "lint:strict",
+                    "Strict Lint",
+                    "Run strict ESLint check",
+                );
+                push_script(
+                    actions,
+                    "ios",
+                    "Run iOS",
+                    "Build and launch on iOS Simulator",
+                );
+                push_script(
+                    actions,
+                    "android",
+                    "Run Android",
+                    "Build and launch on Android Emulator",
+                );
+                push_script(
+                    actions,
+                    "web",
+                    "Web Preview",
+                    "Start web development preview",
+                );
+
+                if is_expo {
+                    if !scripts.contains_key("ios") {
+                        actions.push(repo_action(
+                            "iOS Simulator",
+                            "Start Expo and open iOS Simulator",
+                            "npx",
+                            &["expo", "start", "--ios"],
+                            StackKind::Expo,
+                            Some(dir.clone()),
+                            false,
+                        ));
+                    }
+                    if !scripts.contains_key("android") {
+                        actions.push(repo_action(
+                            "Android Emulator",
+                            "Start Expo and open Android Emulator",
+                            "npx",
+                            &["expo", "start", "--android"],
+                            StackKind::Expo,
+                            Some(dir.clone()),
+                            false,
+                        ));
+                    }
+                    if !scripts.contains_key("web") {
+                        actions.push(repo_action(
+                            "Web Preview",
+                            "Start Expo Web server",
+                            "npx",
+                            &["expo", "start", "--web"],
+                            StackKind::Expo,
+                            Some(dir.clone()),
+                            false,
+                        ));
+                    }
+                    actions.push(repo_action(
+                        "Clear Metro Cache",
+                        "Start Expo with a clean Metro bundler cache",
+                        "npx",
+                        &["expo", "start", "--clear"],
+                        StackKind::Expo,
+                        Some(dir.clone()),
+                        false,
+                    ));
+                    actions.push(repo_action(
+                        "Start Tunnel (QR)",
+                        "Expose Expo Metro via an external tunnel URL (review first)",
+                        "npx",
+                        &["expo", "start", "--tunnel"],
+                        StackKind::Expo,
+                        Some(dir.clone()),
+                        false,
+                    ));
+                    actions.push(repo_action(
+                        "Expo Doctor",
+                        "Diagnose Expo project configuration and dependency issues",
+                        "npx",
+                        &["expo-doctor"],
+                        StackKind::Expo,
+                        Some(dir.clone()),
+                        false,
+                    ));
+                    actions.push(repo_action(
+                        "Check Expo Deps",
+                        "Check package versions compatible with current Expo SDK",
+                        "npx",
+                        &["expo", "install", "--check"],
+                        StackKind::Expo,
+                        Some(dir.clone()),
+                        false,
+                    ));
+                } else {
+                    actions.push(repo_action(
+                        "Reset Metro Cache",
+                        "Start React Native Metro with --reset-cache",
+                        "npx",
+                        &["react-native", "start", "--reset-cache"],
+                        StackKind::ReactNative,
+                        Some(dir.clone()),
+                        false,
+                    ));
+                }
             }
         }
     }

@@ -150,6 +150,17 @@ pub fn build_lan_activation_plan(
                 ensure_passthrough_separator(&svc.command, &mut args);
                 replace_or_push_flag(&mut args, "-H", "0.0.0.0");
             }
+            Some(StackKind::Expo) => {
+                // Force Metro to advertise the Mac's exact LAN IP even with VPN/Docker bridges.
+                env.insert("REACT_NATIVE_PACKAGER_HOSTNAME".to_string(), lan_ip.clone());
+                ensure_passthrough_separator(&svc.command, &mut args);
+                replace_or_push_flag(&mut args, "--host", "lan");
+            }
+            Some(StackKind::ReactNative) => {
+                env.insert("REACT_NATIVE_PACKAGER_HOSTNAME".to_string(), lan_ip.clone());
+                ensure_passthrough_separator(&svc.command, &mut args);
+                replace_or_push_flag(&mut args, "--host", "0.0.0.0");
+            }
             Some(StackKind::Laravel) => {
                 let mut replaced = false;
                 for arg in &mut args {
@@ -192,10 +203,16 @@ pub fn build_lan_activation_plan(
         }
     }
 
+    let lan_url = if matches!(svc.stack, Some(StackKind::Expo)) {
+        format!("exp://{lan_ip}:{port}")
+    } else {
+        format!("http://{lan_ip}:{port}")
+    };
+
     Ok(LanActivationPlan {
         service_id: svc.id.clone(),
         lan_ip: lan_ip.clone(),
-        lan_url: format!("http://{lan_ip}:{port}"),
+        lan_url,
         modified_command: svc.command.clone(),
         modified_args: args,
         extra_env: env,
