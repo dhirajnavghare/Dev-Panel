@@ -85,6 +85,14 @@ pub fn detect_project(
         &mut services,
         &mut actions,
     );
+    detect_python(
+        &canonical,
+        project_id,
+        &mut stacks,
+        &mut services,
+        &mut actions,
+    );
+    detect_makefile(&canonical, &mut stacks, &mut actions);
     detect_docker_compose(
         &canonical,
         project_id,
@@ -93,6 +101,7 @@ pub fn detect_project(
         &mut actions,
         &mut warnings,
     );
+    detect_static_site(&canonical, project_id, &mut stacks, &mut services);
     detect_custom_toml(
         &canonical,
         project_id,
@@ -157,6 +166,16 @@ pub fn has_project_markers(dir: &Path) -> bool {
         "Cargo.toml",
         "composer.json",
         "artisan",
+        "pyproject.toml",
+        "requirements.txt",
+        "requirements-docs.txt",
+        "mkdocs.yml",
+        "mkdocs.yaml",
+        "manage.py",
+        "Makefile",
+        "Caddyfile",
+        "nginx.conf",
+        "index.html",
         "compose.yml",
         "compose.yaml",
         "docker-compose.yml",
@@ -164,7 +183,28 @@ pub fn has_project_markers(dir: &Path) -> bool {
         "pnpm-workspace.yaml",
         "turbo.json",
     ];
-    MARKERS.iter().any(|m| dir.join(m).is_file())
+    if MARKERS.iter().any(|m| dir.join(m).is_file()) {
+        return true;
+    }
+    // Check top-level Python scripts or 1-level nested Cargo crates (e.g. `AGI/`, `gurukhojo_mvp/`).
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.')
+                || matches!(name.as_str(), "node_modules" | "target" | "dist" | "build")
+            {
+                continue;
+            }
+            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("py") {
+                return true;
+            }
+            if p.is_dir() && p.join("Cargo.toml").is_file() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -533,12 +573,41 @@ fn parse_gradle_includes(settings_text: &str) -> Vec<String> {
 }
 
 fn detect_node_package_manager(root: &Path) -> (StackKind, &'static str) {
+    // Priority 1: concrete lockfiles (prevents misclassifying npm repos that also contain
+    // `pnpm-workspace.yaml` alongside `package-lock.json`, e.g. `dhirajnavghare.com` & `sanatan.cc`).
     if root.join("bun.lockb").is_file() || root.join("bun.lock").is_file() {
-        (StackKind::NodeBun, "bun")
-    } else if root.join("pnpm-lock.yaml").is_file() || root.join("pnpm-workspace.yaml").is_file() {
+        return (StackKind::NodeBun, "bun");
+    }
+    if root.join("pnpm-lock.yaml").is_file() {
+        return (StackKind::NodePnpm, "pnpm");
+    }
+    if root.join("yarn.lock").is_file() {
+        return (StackKind::NodeYarn, "yarn");
+    }
+    if root.join("package-lock.json").is_file() || root.join("npm-shrinkwrap.json").is_file() {
+        return (StackKind::NodeNpm, "npm");
+    }
+    // Priority 2: Corepack `packageManager` field in `package.json`.
+    if let Ok(raw) = fs::read_to_string(root.join("package.json"))
+        && let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(pm) = json.get("packageManager").and_then(|v| v.as_str())
+    {
+        if pm.starts_with("pnpm@") {
+            return (StackKind::NodePnpm, "pnpm");
+        }
+        if pm.starts_with("yarn@") {
+            return (StackKind::NodeYarn, "yarn");
+        }
+        if pm.starts_with("bun@") {
+            return (StackKind::NodeBun, "bun");
+        }
+        if pm.starts_with("npm@") {
+            return (StackKind::NodeNpm, "npm");
+        }
+    }
+    // Priority 3: workspace marker fallback when no lockfile or `packageManager` exists.
+    if root.join("pnpm-workspace.yaml").is_file() {
         (StackKind::NodePnpm, "pnpm")
-    } else if root.join("yarn.lock").is_file() {
-        (StackKind::NodeYarn, "yarn")
     } else {
         (StackKind::NodeNpm, "npm")
     }
@@ -594,6 +663,8 @@ fn detect_node_workspace(
             || dir.join("vite.config.ts").is_file()
             || dir.join("vite.config.js").is_file()
             || dir.join("vite.config.mjs").is_file();
+        let is_cra = !is_next && !is_vite && deps_contains("react-scripts");
+        let is_fastify = !is_next && !is_vite && deps_contains("fastify");
 
         let svc_stack = if is_expo {
             stacks.push(StackKind::Expo);
@@ -607,6 +678,12 @@ fn detect_node_workspace(
         } else if is_vite {
             stacks.push(StackKind::Vite);
             StackKind::Vite
+        } else if is_cra {
+            stacks.push(StackKind::CreateReactApp);
+            StackKind::CreateReactApp
+        } else if is_fastify {
+            stacks.push(StackKind::Fastify);
+            StackKind::Fastify
         } else {
             pm_stack.clone()
         };
@@ -628,7 +705,7 @@ fn detect_node_workspace(
                 let default_port =
                     extract_port_from_script(script_body).or(if is_expo || is_react_native {
                         Some(8081)
-                    } else if is_next {
+                    } else if is_next || is_cra || is_fastify {
                         Some(3000)
                     } else if is_vite {
                         crate::stack_workbench::detect_vite_config_port(&dir).or(Some(5173))
@@ -650,6 +727,19 @@ fn detect_node_workspace(
                     default_port,
                     CommandSource::RepoDetected,
                     &format!("Detected from package.json script '{script_name}'"),
+                ));
+            } else if dir == root && dir.join("index.js").is_file() {
+                services.push(unapproved_service(
+                    project_id,
+                    format!("{pkg_name} (index.js)"),
+                    svc_stack.clone(),
+                    "node",
+                    vec!["index.js".into()],
+                    false,
+                    dir.clone(),
+                    None,
+                    CommandSource::RepoDetected,
+                    "Detected Node.js entry point index.js",
                 ));
             }
 
@@ -737,14 +827,48 @@ fn detect_node_workspace(
                     ("lint:strict", "Strict Lint", "Run strict linter check"),
                     ("test:e2e", "E2E Tests", "Run end-to-end tests"),
                     ("e2e", "E2E Tests", "Run end-to-end tests"),
+                    ("test:unit", "Unit Tests", "Run unit tests"),
+                    (
+                        "test:integration",
+                        "Integration Tests",
+                        "Run integration tests",
+                    ),
+                    ("test:coverage", "Test Coverage", "Run tests with coverage"),
+                    ("test:ci", "CI Tests", "Run CI test suite"),
+                    ("test:a11y", "A11y Tests", "Run accessibility tests"),
+                    ("verify", "Verify", "Run project verification pipeline"),
+                    ("validate", "Validate", "Run full validation suite"),
+                    ("check:config", "Check Config", "Validate app configuration"),
+                    ("check:budget", "Bundle Budget", "Check bundle size budget"),
+                    ("dev:watch", "Dev Watch", "Run server in watch mode"),
+                    (
+                        "generate:schema",
+                        "Generate Schema",
+                        "Generate database schema definitions",
+                    ),
+                    ("examples", "Run Examples", "Run project example scripts"),
+                    ("benchmark", "Benchmark", "Run project benchmarks"),
                     ("db:generate", "DB Generate", "Generate database client"),
                     ("prisma:generate", "DB Generate", "Generate Prisma client"),
                     ("db:migrate", "DB Migrate", "Run database migrations"),
                     ("prisma:migrate", "DB Migrate", "Run Prisma migrations"),
+                    ("migrate", "DB Migrate", "Run Knex database migrations"),
+                    (
+                        "migrate:rollback",
+                        "DB Rollback",
+                        "Rollback latest database migration",
+                    ),
+                    ("db:seed", "DB Seed", "Seed database with initial data"),
+                    ("seed", "DB Seed", "Seed database with initial data"),
                     ("db:push", "DB Push", "Push database schema changes"),
                     ("prisma:push", "DB Push", "Push Prisma schema changes"),
                     ("db:studio", "DB Studio", "Launch database studio UI"),
                     ("prisma:studio", "DB Studio", "Launch Prisma Studio UI"),
+                    (
+                        "build:standalone",
+                        "Standalone Build",
+                        "Build standalone production output",
+                    ),
                 ] {
                     push_web_script(actions, script, title, desc);
                 }
@@ -800,6 +924,17 @@ fn detect_node_workspace(
                         "Run Biome lint and format check (read-only)",
                         "npx",
                         &["@biomejs/biome", "check", "."],
+                        svc_stack.clone(),
+                        Some(dir.clone()),
+                        false,
+                    ));
+                }
+                if dir.join(".gitleaks.toml").is_file() {
+                    actions.push(repo_action(
+                        "Gitleaks Scan",
+                        "Scan repository for accidentally committed secrets",
+                        "gitleaks",
+                        &["detect", "--source", ".", "--no-banner"],
                         svc_stack.clone(),
                         Some(dir.clone()),
                         false,
@@ -946,6 +1081,35 @@ fn detect_node_workspace(
                         Some(dir.clone()),
                         false,
                     ));
+                    if dir.join(".maestro").is_dir() {
+                        actions.push(repo_action(
+                            "Maestro E2E",
+                            "Run Maestro mobile UI E2E flows in .maestro/",
+                            "maestro",
+                            &["test", ".maestro"],
+                            StackKind::Expo,
+                            Some(dir.clone()),
+                            false,
+                        ));
+                    }
+                    for (script, title, desc) in [
+                        ("test:coverage", "Test Coverage", "Run tests with coverage"),
+                        ("test:ci", "CI Tests", "Run CI test suite"),
+                        (
+                            "test:e2e:router",
+                            "E2E Router Tests",
+                            "Run Expo Router end-to-end tests",
+                        ),
+                        ("check:quality", "Quality Check", "Run project quality gate"),
+                        ("quality", "Full Quality", "Run full quality verification"),
+                        (
+                            "build:validate",
+                            "Validate Build",
+                            "Validate Expo config and production JS export",
+                        ),
+                    ] {
+                        push_script(actions, script, title, desc);
+                    }
                 } else {
                     actions.push(repo_action(
                         "Reset Metro Cache",
@@ -1363,6 +1527,48 @@ fn detect_rust(
 ) {
     let cargo_path = root.join("Cargo.toml");
     if !cargo_path.is_file() {
+        // Scan 1-level subdirectories for nested Cargo crates (including folders with spaces,
+        // e.g. `gurukhojo_mvp/tutor_api` and `gurukhojo_mvp/tutor_api _leads`).
+        if let Ok(entries) = fs::read_dir(root) {
+            let mut subdirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            subdirs.sort();
+            let mut found_nested = false;
+            for sub in subdirs {
+                let name = sub.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                if name.starts_with('.')
+                    || matches!(name, "node_modules" | "target" | "dist" | "build")
+                    || !sub.is_dir()
+                    || !sub.join("Cargo.toml").is_file()
+                {
+                    continue;
+                }
+                found_nested = true;
+                let sub_raw = fs::read_to_string(sub.join("Cargo.toml")).unwrap_or_default();
+                let sub_tbl: toml::Table = sub_raw.parse().unwrap_or_default();
+                let crate_name = sub_tbl
+                    .get("package")
+                    .and_then(|p| p.get("name"))
+                    .and_then(|n| n.as_str())
+                    .unwrap_or(name)
+                    .to_string();
+                let port = crate::stack_workbench::detect_rust_port(&sub);
+                services.push(unapproved_service(
+                    project_id,
+                    format!("cargo run ({crate_name})"),
+                    StackKind::RustCargo,
+                    "cargo",
+                    vec!["run".into()],
+                    false,
+                    sub.clone(),
+                    port,
+                    CommandSource::RepoDetected,
+                    &format!("Detected nested Rust crate in '{name}/'"),
+                ));
+            }
+            if found_nested {
+                stacks.push(StackKind::RustCargo);
+            }
+        }
         return;
     }
     let raw = fs::read_to_string(&cargo_path).unwrap_or_default();
@@ -1696,6 +1902,347 @@ fn detect_docker_compose(
 
 fn parse_compose_host_port(val: &serde_yaml_ng::Value) -> Option<u16> {
     crate::stack_workbench::parse_compose_host_port(val)
+}
+
+fn detect_python(
+    root: &Path,
+    project_id: &str,
+    stacks: &mut Vec<StackKind>,
+    services: &mut Vec<ServiceConfig>,
+    actions: &mut Vec<CustomAction>,
+) {
+    let py_bin = if root.join(".venv/bin/python").is_file() {
+        ".venv/bin/python"
+    } else if root.join("venv/bin/python").is_file() {
+        "venv/bin/python"
+    } else {
+        "python3"
+    };
+
+    // MkDocs documentation site (e.g. `gurukhojo/mkdocs.yml`)
+    if root.join("mkdocs.yml").is_file() || root.join("mkdocs.yaml").is_file() {
+        stacks.push(StackKind::MkDocs);
+        services.push(unapproved_service(
+            project_id,
+            "MkDocs Server".to_string(),
+            StackKind::MkDocs,
+            "mkdocs",
+            vec!["serve".into(), "--dev-addr".into(), "127.0.0.1:8000".into()],
+            false,
+            root.to_owned(),
+            Some(8000),
+            CommandSource::RepoDetected,
+            "Detected mkdocs.yml documentation site",
+        ));
+        actions.push(repo_action(
+            "MkDocs Build",
+            "Build static documentation site strictly",
+            "mkdocs",
+            &["build", "--strict"],
+            StackKind::MkDocs,
+            Some(root.to_owned()),
+            false,
+        ));
+    }
+
+    let has_pyproject = root.join("pyproject.toml").is_file();
+    let has_reqs = ["requirements.txt", "requirements-dev.txt", "Pipfile"]
+        .iter()
+        .any(|f| root.join(f).is_file());
+    let has_manage_py = root.join("manage.py").is_file();
+
+    let mut top_py_scripts: Vec<PathBuf> = fs::read_dir(root)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension().and_then(|e| e.to_str()) == Some("py")
+                && !matches!(
+                    p.file_name().and_then(|n| n.to_str()),
+                    Some("setup.py" | "__init__.py" | "manage.py")
+                )
+        })
+        .collect();
+    top_py_scripts.sort();
+
+    if !has_pyproject && !has_reqs && !has_manage_py && top_py_scripts.is_empty() {
+        return;
+    }
+
+    let mut haystack = String::new();
+    for f in [
+        "pyproject.toml",
+        "requirements.txt",
+        "requirements-dev.txt",
+        "Pipfile",
+    ] {
+        if let Ok(t) = fs::read_to_string(root.join(f)) {
+            haystack.push_str(&t.to_lowercase());
+            haystack.push('\n');
+        }
+    }
+    for sp in top_py_scripts.iter().take(5) {
+        if let Ok(t) = fs::read_to_string(sp) {
+            haystack.push_str(&t.chars().take(2048).collect::<String>().to_lowercase());
+            haystack.push('\n');
+        }
+    }
+
+    let is_django = has_manage_py;
+    let is_fastapi = haystack.contains("fastapi");
+    let is_flask = !is_fastapi && haystack.contains("flask");
+
+    if is_django {
+        stacks.push(StackKind::Django);
+        services.push(unapproved_service(
+            project_id,
+            "Django Dev Server".to_string(),
+            StackKind::Django,
+            py_bin,
+            vec![
+                "manage.py".into(),
+                "runserver".into(),
+                "127.0.0.1:8000".into(),
+            ],
+            false,
+            root.to_owned(),
+            Some(8000),
+            CommandSource::RepoDetected,
+            "Detected Django manage.py",
+        ));
+        actions.push(repo_action(
+            "Django Check",
+            "Run Django system checks",
+            py_bin,
+            &["manage.py", "check"],
+            StackKind::Django,
+            Some(root.to_owned()),
+            false,
+        ));
+        actions.push(repo_action(
+            "Django Migrate",
+            "Apply pending Django database migrations",
+            py_bin,
+            &["manage.py", "migrate"],
+            StackKind::Django,
+            Some(root.to_owned()),
+            false,
+        ));
+        actions.push(repo_action(
+            "Django Test",
+            "Run Django test suite",
+            py_bin,
+            &["manage.py", "test"],
+            StackKind::Django,
+            Some(root.to_owned()),
+            false,
+        ));
+    } else if is_fastapi {
+        stacks.push(StackKind::FastApi);
+        let entry = top_py_scripts
+            .iter()
+            .find(|p| {
+                matches!(
+                    p.file_name().and_then(|n| n.to_str()),
+                    Some("main.py" | "app.py")
+                )
+            })
+            .and_then(|p| p.file_stem().and_then(|s| s.to_str()))
+            .unwrap_or("main");
+        services.push(unapproved_service(
+            project_id,
+            "FastAPI (Uvicorn)".to_string(),
+            StackKind::FastApi,
+            "uvicorn",
+            vec![
+                format!("{entry}:app"),
+                "--host".into(),
+                "127.0.0.1".into(),
+                "--port".into(),
+                "8000".into(),
+                "--reload".into(),
+            ],
+            false,
+            root.to_owned(),
+            Some(8000),
+            CommandSource::RepoDetected,
+            "Detected FastAPI dependency or import",
+        ));
+    } else if is_flask {
+        stacks.push(StackKind::Flask);
+        services.push(unapproved_service(
+            project_id,
+            "Flask Dev Server".to_string(),
+            StackKind::Flask,
+            "flask",
+            vec![
+                "run".into(),
+                "--host".into(),
+                "127.0.0.1".into(),
+                "--port".into(),
+                "5000".into(),
+            ],
+            false,
+            root.to_owned(),
+            Some(5000),
+            CommandSource::RepoDetected,
+            "Detected Flask dependency or import",
+        ));
+    } else {
+        stacks.push(StackKind::Python);
+        if let Some(script) = top_py_scripts.first()
+            && let Some(fname) = script.file_name().and_then(|n| n.to_str())
+        {
+            services.push(unapproved_service(
+                project_id,
+                format!("Python ({fname})"),
+                StackKind::Python,
+                py_bin,
+                vec![fname.to_string()],
+                false,
+                root.to_owned(),
+                None,
+                CommandSource::RepoDetected,
+                &format!("Detected Python entry script '{fname}'"),
+            ));
+            actions.push(repo_action(
+                "Python Syntax Check",
+                "Compile-check entry script without executing it",
+                py_bin,
+                &["-m", "py_compile", fname],
+                StackKind::Python,
+                Some(root.to_owned()),
+                false,
+            ));
+        }
+    }
+
+    if haystack.contains("pytest") {
+        actions.push(repo_action(
+            "Pytest",
+            "Run Python test suite with pytest",
+            "pytest",
+            &[],
+            StackKind::Python,
+            Some(root.to_owned()),
+            false,
+        ));
+    }
+    if haystack.contains("ruff") {
+        actions.push(repo_action(
+            "Ruff Check",
+            "Run Ruff linter across Python files",
+            "ruff",
+            &["check", "."],
+            StackKind::Python,
+            Some(root.to_owned()),
+            false,
+        ));
+    }
+}
+
+fn detect_makefile(root: &Path, stacks: &mut Vec<StackKind>, actions: &mut Vec<CustomAction>) {
+    let mf = root.join("Makefile");
+    if !mf.is_file() {
+        return;
+    }
+    let Ok(raw) = fs::read_to_string(&mf) else {
+        return;
+    };
+    static RE_TARGET: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^([a-zA-Z0-9_-]+)\s*:").expect("valid"));
+    let targets: Vec<String> = RE_TARGET
+        .captures_iter(&raw)
+        .map(|c| c[1].to_string())
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    stacks.push(StackKind::Makefile);
+    for (target, title, desc) in [
+        ("dev", "Make dev", "Run Makefile `dev` target"),
+        ("check", "Make check", "Run Makefile `check` target"),
+        ("test", "Make test", "Run Makefile `test` target"),
+        (
+            "test-e2e",
+            "Make test-e2e",
+            "Run Makefile `test-e2e` target",
+        ),
+        ("openapi", "Make openapi", "Run Makefile `openapi` target"),
+        ("sdk-ts", "Make sdk-ts", "Generate TypeScript SDK"),
+        ("sdk-py", "Make sdk-py", "Generate Python SDK"),
+        (
+            "docker-up",
+            "Make docker-up",
+            "Start Docker services via Make",
+        ),
+        (
+            "docker-down",
+            "Make docker-down",
+            "Stop Docker services via Make",
+        ),
+    ] {
+        if targets.iter().any(|t| t == target) {
+            actions.push(repo_action(
+                title,
+                desc,
+                "make",
+                &[target],
+                StackKind::Makefile,
+                Some(root.to_owned()),
+                false,
+            ));
+        }
+    }
+}
+
+fn detect_static_site(
+    root: &Path,
+    project_id: &str,
+    stacks: &mut Vec<StackKind>,
+    services: &mut Vec<ServiceConfig>,
+) {
+    let has_web_server = services.iter().any(|s| {
+        matches!(
+            s.stack,
+            Some(
+                StackKind::NextJs
+                    | StackKind::Vite
+                    | StackKind::CreateReactApp
+                    | StackKind::Laravel
+                    | StackKind::PhpBuiltin
+                    | StackKind::SpringBoot
+                    | StackKind::Django
+                    | StackKind::FastApi
+                    | StackKind::Flask
+                    | StackKind::MkDocs
+            )
+        )
+    });
+    if !has_web_server && root.join("index.html").is_file() {
+        stacks.push(StackKind::StaticSite);
+        services.push(unapproved_service(
+            project_id,
+            "Static HTML Server".to_string(),
+            StackKind::StaticSite,
+            "python3",
+            vec![
+                "-m".into(),
+                "http.server".into(),
+                "8080".into(),
+                "--bind".into(),
+                "127.0.0.1".into(),
+            ],
+            false,
+            root.to_owned(),
+            Some(8080),
+            CommandSource::RepoDetected,
+            "Detected index.html static web site",
+        ));
+    }
 }
 
 fn detect_custom_toml(

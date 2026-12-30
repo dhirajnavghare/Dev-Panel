@@ -355,18 +355,29 @@ pub fn stack_specificity_rank(stack: &StackKind) -> u8 {
         | StackKind::ReactNative
         | StackKind::NextJs
         | StackKind::Vite
+        | StackKind::CreateReactApp
+        | StackKind::Fastify
         | StackKind::Laravel
         | StackKind::LaravelHorizon
         | StackKind::LaravelQueue
         | StackKind::SpringBoot
         | StackKind::RustCargoWatch
+        | StackKind::FastApi
+        | StackKind::Flask
+        | StackKind::Django
+        | StackKind::MkDocs
         | StackKind::DockerCompose => 3,
-        StackKind::JavaMaven | StackKind::JavaGradle | StackKind::RustCargo => 2,
+        StackKind::JavaMaven
+        | StackKind::JavaGradle
+        | StackKind::RustCargo
+        | StackKind::StaticSite
+        | StackKind::Makefile => 2,
         StackKind::NodeNpm
         | StackKind::NodePnpm
         | StackKind::NodeYarn
         | StackKind::NodeBun
-        | StackKind::PhpBuiltin => 1,
+        | StackKind::PhpBuiltin
+        | StackKind::Python => 1,
         StackKind::Custom(_) => 0,
     }
 }
@@ -384,13 +395,21 @@ pub fn is_stack_upgrade(current: Option<&StackKind>, candidate: &StackKind) -> b
         (cur, candidate),
         (
             StackKind::NodeNpm | StackKind::NodePnpm | StackKind::NodeYarn | StackKind::NodeBun,
-            StackKind::Expo | StackKind::ReactNative | StackKind::NextJs | StackKind::Vite
+            StackKind::Expo
+                | StackKind::ReactNative
+                | StackKind::NextJs
+                | StackKind::Vite
+                | StackKind::CreateReactApp
+                | StackKind::Fastify
         ) | (
             StackKind::JavaMaven | StackKind::JavaGradle,
             StackKind::SpringBoot
         ) | (
             StackKind::PhpBuiltin,
             StackKind::Laravel | StackKind::LaravelQueue | StackKind::LaravelHorizon
+        ) | (
+            StackKind::Python,
+            StackKind::FastApi | StackKind::Flask | StackKind::Django | StackKind::MkDocs
         )
     );
     same_family && stack_specificity_rank(candidate) > stack_specificity_rank(cur)
@@ -493,7 +512,13 @@ pub fn inspect_project_workbenches(
     if let Some(wb) = inspect_rust_workbench(root, services) {
         cards.push(wb);
     }
+    if let Some(wb) = inspect_python_workbench(root, services) {
+        cards.push(wb);
+    }
     if let Some(wb) = inspect_docker_compose_workbench(root, services) {
+        cards.push(wb);
+    }
+    if let Some(wb) = inspect_static_site_workbench(root, registered_stacks) {
         cards.push(wb);
     }
 
@@ -590,6 +615,14 @@ fn inspect_node_web_workbench(
     let has_jest = find_dep("jest").is_some();
     let has_playwright = find_dep("@playwright/test").is_some();
     let has_biome = find_dep("@biomejs/biome").is_some() || root.join("biome.json").is_file();
+    let has_cra = find_dep("react-scripts").is_some();
+    let has_fastify = find_dep("fastify").is_some();
+    let has_knex = find_dep("knex").is_some()
+        || root.join("knexfile.ts").is_file()
+        || root.join("knexfile.js").is_file();
+    let has_gitleaks = root.join(".gitleaks.toml").is_file();
+    let has_nvmrc = root.join(".nvmrc").is_file();
+    let has_husky = root.join(".husky").is_dir();
     let has_turbo = root.join("turbo.json").is_file();
     let has_nx = root.join("nx.json").is_file();
     let engines_node = json
@@ -605,6 +638,8 @@ fn inspect_node_web_workbench(
     let is_next = next_ver.is_some();
     let next_major = next_ver.as_deref().and_then(parse_semver_major);
     let is_vite = vite_ver.is_some() || has_vite_cfg;
+    let is_cra = !is_next && !is_vite && has_cra;
+    let is_fastify = !is_next && !is_vite && !is_cra && has_fastify;
     let has_app_router = is_next && (root.join("app").is_dir() || root.join("src/app").is_dir());
     let has_pages_router =
         is_next && (root.join("pages").is_dir() || root.join("src/pages").is_dir());
@@ -631,6 +666,10 @@ fn inspect_node_web_workbench(
         StackKind::NextJs
     } else if is_vite {
         StackKind::Vite
+    } else if is_cra {
+        StackKind::CreateReactApp
+    } else if is_fastify {
+        StackKind::Fastify
     } else {
         pm_stack.clone()
     };
@@ -649,6 +688,16 @@ fn inspect_node_web_workbench(
         (
             "Vite Dev Workbench".to_string(),
             "HMR server URL, LAN QR preview, frontend tooling & scripts".to_string(),
+        )
+    } else if is_cra {
+        (
+            "Create React App Workbench".to_string(),
+            "react-scripts dev server, Jest tests & production build".to_string(),
+        )
+    } else if is_fastify {
+        (
+            "Fastify API Workbench".to_string(),
+            "TypeScript API server, DB migrations, live URL & checks".to_string(),
         )
     } else {
         (
@@ -702,6 +751,18 @@ fn inspect_node_web_workbench(
     if has_biome {
         badges.push(WorkbenchBadge::new("Biome", BadgeTone::Muted));
     }
+    if has_knex {
+        badges.push(WorkbenchBadge::new("Knex.js", BadgeTone::Info));
+    }
+    if has_gitleaks {
+        badges.push(WorkbenchBadge::new("Gitleaks", BadgeTone::Ok));
+    }
+    if has_nvmrc {
+        badges.push(WorkbenchBadge::new(".nvmrc", BadgeTone::Muted));
+    }
+    if has_husky {
+        badges.push(WorkbenchBadge::new("Husky", BadgeTone::Muted));
+    }
     if has_turbo {
         badges.push(WorkbenchBadge::new("Turborepo", BadgeTone::Muted));
     } else if has_nx {
@@ -728,13 +789,15 @@ fn inspect_node_web_workbench(
         &[
             StackKind::NextJs,
             StackKind::Vite,
+            StackKind::CreateReactApp,
+            StackKind::Fastify,
             StackKind::NodeNpm,
             StackKind::NodePnpm,
             StackKind::NodeYarn,
             StackKind::NodeBun,
         ],
     )
-    .or(if is_next {
+    .or(if is_next || is_cra || is_fastify {
         Some(3000)
     } else if is_vite {
         detect_vite_config_port(root).or(Some(5173))
@@ -1125,6 +1188,10 @@ fn inspect_java_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Sta
     let has_actuator = combined.contains("spring-boot-starter-actuator");
     let has_devtools = combined.contains("spring-boot-devtools");
     let has_springdoc = combined.contains("springdoc-openapi");
+    let has_langchain4j = combined.contains("langchain4j");
+    let has_qdrant = combined.contains("qdrant");
+    let has_ollama = combined.to_lowercase().contains("ollama");
+    let has_lombok = combined.contains("lombok");
     let has_jpa = combined.contains("spring-boot-starter-data-jpa");
     let has_security = combined.contains("spring-boot-starter-security");
     let has_web = combined.contains("spring-boot-starter-web");
@@ -1140,7 +1207,7 @@ fn inspect_java_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Sta
     });
     static RE_BOOT_PARENT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?s)<artifactId>spring-boot-starter-parent</artifactId>\s*<version>([^<]+)</version>",
+            r"(?s)(?:<artifactId>spring-boot-starter-parent</artifactId>\s*<version>([^<]+)</version>|<spring\.boot\.version>\s*([^<]+?)\s*</spring\.boot\.version>)",
         )
         .expect("valid")
     });
@@ -1153,7 +1220,8 @@ fn inspect_java_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Sta
         .map(|m| m.as_str().to_string());
     let boot_ver = RE_BOOT_PARENT
         .captures(pom_raw.as_deref().unwrap_or(""))
-        .map(|c| c[1].trim().to_string());
+        .and_then(|c| c.get(1).or(c.get(2)))
+        .map(|m| m.as_str().trim().to_string());
 
     let module_count = if is_maven {
         RE_MVN_MOD
@@ -1226,6 +1294,18 @@ fn inspect_java_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Sta
     }
     if has_devtools {
         badges.push(WorkbenchBadge::new("DevTools", BadgeTone::Muted));
+    }
+    if has_langchain4j {
+        badges.push(WorkbenchBadge::new("LangChain4j", BadgeTone::Accent));
+    }
+    if has_qdrant {
+        badges.push(WorkbenchBadge::new("Qdrant", BadgeTone::Info));
+    }
+    if has_ollama {
+        badges.push(WorkbenchBadge::new("Ollama", BadgeTone::Info));
+    }
+    if has_lombok {
+        badges.push(WorkbenchBadge::new("Lombok", BadgeTone::Muted));
     }
     if has_web {
         badges.push(WorkbenchBadge::new("Web", BadgeTone::Muted));
@@ -1401,6 +1481,9 @@ fn inspect_rust_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Sta
         ("rocket", "Rocket", BadgeTone::Ok),
         ("warp", "warp", BadgeTone::Ok),
         ("leptos", "Leptos", BadgeTone::Ok),
+        ("sea-orm", "SeaORM", BadgeTone::Info),
+        ("sqlx", "SQLx", BadgeTone::Info),
+        ("utoipa", "OpenAPI", BadgeTone::Ok),
         ("tokio", "tokio", BadgeTone::Muted),
         ("eframe", "eframe/egui", BadgeTone::Info),
         ("tauri", "Tauri", BadgeTone::Info),
@@ -1408,6 +1491,18 @@ fn inspect_rust_workbench(root: &Path, services: &[ServiceConfig]) -> Option<Sta
         if dep_haystack.contains(needle) {
             badges.push(WorkbenchBadge::new(label, tone));
         }
+    }
+    if root.join("Makefile").is_file() {
+        badges.push(WorkbenchBadge::new("Makefile", BadgeTone::Muted));
+    }
+    if root.join("Caddyfile").is_file() {
+        badges.push(WorkbenchBadge::new("Caddyfile", BadgeTone::Muted));
+    }
+    if root.join("sdk/python").is_dir() {
+        badges.push(WorkbenchBadge::new("SDK: Python", BadgeTone::Muted));
+    }
+    if root.join("sdk/typescript").is_dir() {
+        badges.push(WorkbenchBadge::new("SDK: TS", BadgeTone::Muted));
     }
 
     let default_port =
@@ -1612,6 +1707,174 @@ fn parse_semver_major(raw: &str) -> Option<u32> {
         .take_while(|c| c.is_ascii_digit())
         .collect();
     digits.parse::<u32>().ok()
+}
+
+fn inspect_python_workbench(root: &Path, services: &[ServiceConfig]) -> Option<StackWorkbenchInfo> {
+    let has_mkdocs = root.join("mkdocs.yml").is_file() || root.join("mkdocs.yaml").is_file();
+    let has_pyproject = root.join("pyproject.toml").is_file();
+    let has_reqs = [
+        "requirements.txt",
+        "requirements-dev.txt",
+        "requirements-docs.txt",
+        "Pipfile",
+    ]
+    .iter()
+    .any(|f| root.join(f).is_file());
+    let has_manage_py = root.join("manage.py").is_file();
+    let top_py: Vec<_> = fs::read_dir(root)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("py"))
+        .collect();
+    if !has_mkdocs && !has_pyproject && !has_reqs && !has_manage_py && top_py.is_empty() {
+        return None;
+    }
+
+    let mut hay = String::new();
+    for f in [
+        "pyproject.toml",
+        "requirements.txt",
+        "requirements-dev.txt",
+        "requirements-docs.txt",
+        "Pipfile",
+    ] {
+        if let Ok(t) = fs::read_to_string(root.join(f)) {
+            hay.push_str(&t.to_lowercase());
+        }
+    }
+    for sp in top_py.iter().take(4) {
+        if let Ok(t) = fs::read_to_string(sp) {
+            hay.push_str(&t.chars().take(2048).collect::<String>().to_lowercase());
+        }
+    }
+
+    let is_django = has_manage_py;
+    let is_fastapi = hay.contains("fastapi");
+    let is_flask = !is_fastapi && hay.contains("flask");
+    let primary_stack = if is_django {
+        StackKind::Django
+    } else if is_fastapi {
+        StackKind::FastApi
+    } else if is_flask {
+        StackKind::Flask
+    } else if has_mkdocs {
+        StackKind::MkDocs
+    } else {
+        StackKind::Python
+    };
+
+    let mut matched = vec![primary_stack.clone()];
+    if has_mkdocs && !matched.contains(&StackKind::MkDocs) {
+        matched.push(StackKind::MkDocs);
+    }
+
+    let mut badges = vec![WorkbenchBadge::new(
+        primary_stack.display_name(),
+        BadgeTone::Accent,
+    )];
+    if root.join(".venv").is_dir() || root.join("venv").is_dir() {
+        badges.push(WorkbenchBadge::new(".venv", BadgeTone::Ok));
+    }
+    if has_mkdocs && primary_stack != StackKind::MkDocs {
+        badges.push(WorkbenchBadge::new("MkDocs", BadgeTone::Info));
+    }
+    for (needle, label, tone) in [
+        ("transformers", "Transformers", BadgeTone::Info),
+        ("torch", "PyTorch", BadgeTone::Info),
+        ("langchain", "LangChain", BadgeTone::Info),
+        ("pytest", "pytest", BadgeTone::Muted),
+        ("ruff", "Ruff", BadgeTone::Muted),
+    ] {
+        if hay.contains(needle) {
+            badges.push(WorkbenchBadge::new(label, tone));
+        }
+    }
+
+    let default_port = find_port_for_stacks(
+        services,
+        &[
+            StackKind::Django,
+            StackKind::FastApi,
+            StackKind::Flask,
+            StackKind::MkDocs,
+        ],
+    )
+    .or(match primary_stack {
+        StackKind::Django | StackKind::FastApi | StackKind::MkDocs => Some(8000),
+        StackKind::Flask => Some(5000),
+        _ => None,
+    });
+    if let Some(p) = default_port {
+        badges.push(WorkbenchBadge::new(format!(":{p}"), BadgeTone::Info));
+    }
+
+    Some(StackWorkbenchInfo {
+        id: "python".into(),
+        primary_stack: primary_stack.clone(),
+        matched_stacks: matched,
+        title: if primary_stack == StackKind::MkDocs {
+            "MkDocs Documentation Workbench".into()
+        } else {
+            format!("{} Workbench", primary_stack.display_name())
+        },
+        subtitle: "Python environment, live URL/QR, docs preview & checks".into(),
+        badges,
+        default_port,
+        health_url: None,
+        docs_url: (primary_stack == StackKind::FastApi)
+            .then(|| default_port.map(|p| format!("http://127.0.0.1:{p}/docs")))
+            .flatten(),
+        notes: vec![if primary_stack == StackKind::Python {
+            "Create a local `.venv` for isolated dependencies; DevPanel automatically uses `.venv/bin/python` when present.".into()
+        } else {
+            "DevPanel binds Python dev servers to 127.0.0.1 by default; use 'Expose LAN QR' for Wi-Fi access.".into()
+        }],
+        warnings: Vec::new(),
+        workspace_count: 1,
+        is_docker_compose: false,
+        recommended_action_names: if primary_stack == StackKind::MkDocs {
+            vec!["MkDocs Build".into()]
+        } else {
+            Vec::new()
+        },
+    })
+}
+
+fn inspect_static_site_workbench(
+    root: &Path,
+    registered_stacks: &[StackKind],
+) -> Option<StackWorkbenchInfo> {
+    if !registered_stacks.contains(&StackKind::StaticSite) {
+        return None;
+    }
+    let mut badges = vec![
+        WorkbenchBadge::new("Static HTML", BadgeTone::Accent),
+        WorkbenchBadge::new(":8080", BadgeTone::Info),
+    ];
+    if root.join("nginx.conf").is_file() {
+        badges.push(WorkbenchBadge::new("nginx.conf", BadgeTone::Muted));
+    }
+    Some(StackWorkbenchInfo {
+        id: "static".into(),
+        primary_stack: StackKind::StaticSite,
+        matched_stacks: vec![StackKind::StaticSite],
+        title: "Static Site Workbench".into(),
+        subtitle: "Zero-config local HTTP preview via Python `http.server`".into(),
+        badges,
+        default_port: Some(8080),
+        health_url: None,
+        docs_url: None,
+        notes: vec![
+            "Serves index.html cleanly on 127.0.0.1:8080 without extra dependencies.".into(),
+        ],
+        warnings: Vec::new(),
+        workspace_count: 1,
+        is_docker_compose: false,
+        recommended_action_names: Vec::new(),
+    })
 }
 
 #[cfg(test)]
@@ -2025,5 +2288,246 @@ mod tests {
                 .any(|b| b.label == "1 healthcheck(s)")
         );
         assert!(dc_wbs[0].warnings.iter().any(|w| w.contains("--profile")));
+    }
+
+    #[test]
+    fn detects_all_17_dhirajnavghare_repo_layouts_accurately() {
+        fn make(files: &[(&str, &str)]) -> tempfile::TempDir {
+            let tmp = tempfile::tempdir().unwrap();
+            for (rel, body) in files {
+                let p = tmp.path().join(rel);
+                if let Some(par) = p.parent() {
+                    fs::create_dir_all(par).unwrap();
+                }
+                fs::write(p, body).unwrap();
+            }
+            tmp
+        }
+
+        // 1. dhirajnavghare.com & sanatan.cc: npm lockfile + packageManager MUST beat pnpm-workspace.yaml
+        let npm_ws = make(&[
+            ("package-lock.json", "{}"),
+            ("pnpm-workspace.yaml", "packages: []\n"),
+            ("next.config.ts", "export default {}"),
+            (
+                "package.json",
+                r#"{"name":"dhirajnavghare.com","packageManager":"npm@10.9.2","dependencies":{"next":"15.2.0","react":"19.0.0"},"scripts":{"dev":"next dev","lint":"eslint","test:e2e":"playwright test"}}"#,
+            ),
+        ]);
+        let r1 = crate::detect::detect_project(npm_ws.path(), "p1", &[], &[]);
+        assert!(
+            r1.stacks.contains(&StackKind::NodeNpm),
+            "got {:?}",
+            r1.stacks
+        );
+        assert!(!r1.stacks.contains(&StackKind::NodePnpm));
+        assert_eq!(r1.services[0].command, "npm");
+
+        // 2. OBAF-next-js: pnpm + drizzle + vitest + playwright + compose
+        let obaf_js = make(&[
+            ("pnpm-lock.yaml", ""),
+            (
+                "docker-compose.yml",
+                "services:\n  db:\n    image: mysql:8\n",
+            ),
+            ("drizzle.config.ts", ""),
+            (
+                "package.json",
+                r#"{"name":"obaf-next","packageManager":"pnpm@12.16.1","dependencies":{"next":"16.0.0","drizzle-orm":"0.40.0"},"scripts":{"dev":"next dev --turbopack","build:standalone":"next build","test:unit":"vitest run","test:integration":"vitest run","db:seed":"tsx src/db/seed.ts"}}"#,
+            ),
+        ]);
+        let r2 = crate::detect::detect_project(obaf_js.path(), "p2", &[], &[]);
+        assert!(r2.stacks.contains(&StackKind::NodePnpm));
+        assert!(r2.stacks.contains(&StackKind::NextJs));
+        assert!(r2.stacks.contains(&StackKind::DockerCompose));
+        for a in [
+            "Standalone Build",
+            "Unit Tests",
+            "Integration Tests",
+            "DB Seed",
+        ] {
+            assert!(r2.actions.iter().any(|x| x.name == a), "missing {a}");
+        }
+
+        // 3. Sanatan-Panchang-And-Muhurta: Expo SDK 58 + .maestro/ + quality scripts
+        let sp = make(&[
+            ("app.json", r#"{"expo":{"name":"SP","slug":"sp"}}"#),
+            (".maestro/smoke.yaml", "appId: com.demo\n"),
+            (
+                "package.json",
+                r#"{"name":"sp","dependencies":{"expo":"~58.0.0","react-native":"0.88.1"},"scripts":{"start":"expo start","test:coverage":"jest --coverage","check:quality":"node q.js","quality":"npm run test:coverage","build:validate":"npx expo export"}}"#,
+            ),
+        ]);
+        let r3 = crate::detect::detect_project(sp.path(), "p3", &[], &[]);
+        assert!(r3.stacks.contains(&StackKind::Expo));
+        assert!(r3.actions.iter().any(|a| a.name == "Maestro E2E"));
+        assert!(r3.actions.iter().any(|a| a.name == "Full Quality"));
+        assert!(
+            crate::expo::inspect_expo_project(sp.path())
+                .unwrap()
+                .has_maestro
+        );
+
+        // 4. Universal-Utility: .gitleaks.toml + .nvmrc + verify + test:a11y
+        let uu = make(&[
+            (".nvmrc", "22\n"),
+            (".gitleaks.toml", "[extend]\n"),
+            (
+                "package.json",
+                r#"{"name":"uu","dependencies":{"next":"15.2.0"},"scripts":{"dev":"next dev","verify":"npm run lint","test:a11y":"playwright test"}}"#,
+            ),
+        ]);
+        let r4 = crate::detect::detect_project(uu.path(), "p4", &[], &[]);
+        assert!(r4.actions.iter().any(|a| a.name == "Gitleaks Scan"));
+        assert!(r4.actions.iter().any(|a| a.name == "Verify"));
+        assert!(r4.actions.iter().any(|a| a.name == "A11y Tests"));
+
+        // 5. Open-Business-Application-Framework (Rust): Makefile + Caddyfile + sea-orm + sdk/
+        let obaf = make(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers=[\"binaries/srv\"]\n[workspace.package]\nedition=\"2021\"\n[workspace.dependencies]\nsea-orm=\"1.1\"\naxum=\"0.8\"\n",
+            ),
+            (
+                "binaries/srv/Cargo.toml",
+                "[package]\nname=\"obaf-server\"\nedition.workspace=true\n",
+            ),
+            (
+                "binaries/srv/src/main.rs",
+                "fn main() { let _ = \"127.0.0.1:8080\"; }",
+            ),
+            (
+                "Makefile",
+                "dev:\n\tcargo run\ncheck:\n\tcargo check\nsdk-py:\n\techo py\n",
+            ),
+            ("Caddyfile", ":80 {}\n"),
+            ("sdk/python/README.md", ""),
+            ("sdk/typescript/README.md", ""),
+        ]);
+        let r5 = crate::detect::detect_project(obaf.path(), "p5", &[], &[]);
+        assert!(r5.stacks.contains(&StackKind::RustCargo));
+        assert!(r5.stacks.contains(&StackKind::Makefile));
+        assert!(
+            r5.services
+                .iter()
+                .any(|s| s.name == "cargo run (obaf-server)" && s.port == Some(8080))
+        );
+        assert!(r5.actions.iter().any(|a| a.name == "Make dev"));
+        assert!(r5.actions.iter().any(|a| a.name == "Make sdk-py"));
+        let w5 = inspect_project_workbenches(obaf.path(), &r5.stacks, &r5.services);
+        assert!(w5[0].badges.iter().any(|b| b.label == "SeaORM"));
+        assert!(w5[0].badges.iter().any(|b| b.label == "Caddyfile"));
+        assert!(w5[0].badges.iter().any(|b| b.label == "SDK: Python"));
+
+        // 6. gurukhojo_mvp: nested Rust crates (including space in folder name!) + static index.html
+        let mvp = make(&[
+            ("index.html", "<html></html>"),
+            ("nginx.conf", "server {}"),
+            (
+                "tutor_api/Cargo.toml",
+                "[package]\nname=\"gurukhojo_api\"\nedition=\"2024\"\n",
+            ),
+            ("tutor_api/src/main.rs", "fn main() {}"),
+            (
+                "tutor_api _leads/Cargo.toml",
+                "[package]\nname=\"tutor_api\"\nedition=\"2021\"\n",
+            ),
+            ("tutor_api _leads/src/main.rs", "fn main() {}"),
+        ]);
+        assert!(crate::detect::has_project_markers(mvp.path()));
+        let r6 = crate::detect::detect_project(mvp.path(), "p6", &[], &[]);
+        assert!(
+            r6.services
+                .iter()
+                .any(|s| s.name == "cargo run (gurukhojo_api)")
+        );
+        assert!(
+            r6.services
+                .iter()
+                .any(|s| s.name == "cargo run (tutor_api)")
+        );
+        assert!(r6.stacks.contains(&StackKind::StaticSite));
+
+        // 7. gurukhojo-server: Fastify + Knex.js
+        let gs = make(&[
+            ("knexfile.ts", ""),
+            (
+                "package.json",
+                r#"{"name":"gk-srv","dependencies":{"fastify":"5.0.0","knex":"3.1.0"},"scripts":{"dev":"ts-node src/main.ts","migrate":"knex migrate:latest","seed":"knex seed:run"}}"#,
+            ),
+        ]);
+        let r7 = crate::detect::detect_project(gs.path(), "p7", &[], &[]);
+        assert!(r7.stacks.contains(&StackKind::Fastify));
+        assert!(r7.actions.iter().any(|a| a.name == "DB Migrate"));
+        assert!(r7.actions.iter().any(|a| a.name == "DB Seed"));
+
+        // 8. gurukhojo-research: Node library with index.js (no dev/start script)
+        let gr = make(&[
+            ("index.js", "module.exports = {};"),
+            (
+                "package.json",
+                r#"{"name":"gk-res","scripts":{"validate":"node -c index.js","examples":"node examples.js"}}"#,
+            ),
+        ]);
+        let r8 = crate::detect::detect_project(gr.path(), "p8", &[], &[]);
+        assert!(
+            r8.services
+                .iter()
+                .any(|s| s.command == "node" && s.args == ["index.js"])
+        );
+        assert!(r8.actions.iter().any(|a| a.name == "Run Examples"));
+
+        // 9. gurukhojo: MkDocs + Node/TS
+        let gk = make(&[
+            ("mkdocs.yml", "site_name: GuruKhojo\n"),
+            ("requirements-docs.txt", "mkdocs-material\n"),
+            (
+                "package.json",
+                r#"{"name":"gk","scripts":{"generate:schema":"ts-node s.ts"}}"#,
+            ),
+        ]);
+        let r9 = crate::detect::detect_project(gk.path(), "p9", &[], &[]);
+        assert!(r9.stacks.contains(&StackKind::MkDocs));
+        assert!(
+            r9.services
+                .iter()
+                .any(|s| s.command == "mkdocs" && s.port == Some(8000))
+        );
+        assert!(r9.actions.iter().any(|a| a.name == "Generate Schema"));
+
+        // 10. gurukhojo-ai: Create React App (react-scripts)
+        let gai = make(&[(
+            "package.json",
+            r#"{"name":"gk-ai","dependencies":{"react":"18.0.0","react-scripts":"5.0.1"},"scripts":{"start":"react-scripts start"}}"#,
+        )]);
+        let r10 = crate::detect::detect_project(gai.path(), "p10", &[], &[]);
+        assert!(r10.stacks.contains(&StackKind::CreateReactApp));
+        assert_eq!(r10.services[0].port, Some(3000));
+
+        // 11. AI: Spring Boot BOM (<spring.boot.version>) + LangChain4j + Qdrant + Ollama + Lombok
+        let ai = make(&[(
+            "pom.xml",
+            "<project><properties><java.version>17</java.version><spring.boot.version>3.3.2</spring.boot.version></properties><description>Ollama RAG</description><dependencies><dependency><artifactId>spring-boot-starter-actuator</artifactId></dependency><dependency><artifactId>langchain4j-qdrant</artifactId></dependency><dependency><artifactId>lombok</artifactId></dependency></dependencies></project>",
+        )]);
+        let r11 = crate::detect::detect_project(ai.path(), "p11", &[], &[]);
+        assert!(r11.stacks.contains(&StackKind::SpringBoot));
+        let w11 = inspect_project_workbenches(ai.path(), &r11.stacks, &r11.services);
+        assert!(w11[0].badges.iter().any(|b| b.label == "Spring Boot 3.3.2"));
+        assert!(w11[0].badges.iter().any(|b| b.label == "LangChain4j"));
+        assert!(w11[0].badges.iter().any(|b| b.label == "Qdrant"));
+        assert!(w11[0].badges.iter().any(|b| b.label == "Ollama"));
+        assert!(w11[0].badges.iter().any(|b| b.label == "Lombok"));
+
+        // 12. AGI: Standalone Python ML script (english_qa.py + transformers)
+        let agi = make(&[(
+            "english_qa.py",
+            "from transformers import pipeline\nprint('ok')\n",
+        )]);
+        assert!(crate::detect::has_project_markers(agi.path()));
+        let r12 = crate::detect::detect_project(agi.path(), "p12", &[], &[]);
+        assert!(r12.stacks.contains(&StackKind::Python));
+        assert!(r12.services.iter().any(|s| s.args == ["english_qa.py"]));
+        let w12 = inspect_project_workbenches(agi.path(), &r12.stacks, &r12.services);
+        assert!(w12[0].badges.iter().any(|b| b.label == "Transformers"));
     }
 }

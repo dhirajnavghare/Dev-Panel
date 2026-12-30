@@ -42,6 +42,8 @@ pub struct ExpoProjectInfo {
     pub eas_profiles: Vec<String>,
     #[serde(default)]
     pub new_arch_enabled: Option<bool>,
+    #[serde(default)]
+    pub has_maestro: bool,
 }
 
 impl ExpoProjectInfo {
@@ -151,6 +153,7 @@ pub fn inspect_expo_project(root: &Path) -> Option<ExpoProjectInfo> {
         has_metro_config,
         eas_profiles,
         new_arch_enabled,
+        has_maestro: root.join(".maestro").is_dir(),
     })
 }
 
