@@ -1,7 +1,7 @@
 use crate::app_menu::{AppMenuAction, AppMenuBar, init_menu_event_channel};
 use crate::design_system::{
-    Icon, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_CAPTION, TEXT_META, TEXT_SECTION,
-    TEXT_TITLE, draw_icon, icon_button, kbd_chip, nav_item, secondary_button,
+    Icon, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_CAPTION, TEXT_META, TEXT_SECTION, TEXT_TITLE,
+    draw_icon, icon_button, nav_item, secondary_button,
 };
 use crate::hotkeys::{ClipboardWatcher, GlobalHotkeyBridge};
 use crate::modals;
@@ -231,11 +231,13 @@ pub struct DevPanelApp {
     pub service_status_filter: ServiceFilterMode,
 
     // Logs & Output Drawer
+    pub sidebar_collapsed: bool,
     pub drawer_open: bool,
     pub drawer_tab: DrawerTab,
     pub drawer_service_id: Option<String>,
     pub drawer_search: String,
     pub drawer_stream_filter: Option<LogStream>,
+    pub drawer_auto_scroll: bool,
     pub drawer_logs: Vec<LogEntry>,
     pub merged_logs: Vec<LogEntry>,
     pub workbench_logs: Vec<LogEntry>,
@@ -353,8 +355,11 @@ impl DevPanelApp {
         let menu_rx = init_menu_event_channel(cc.egui_ctx.clone());
         let app_menu = AppMenuBar::init();
         let tray = TrayController::init(cc.egui_ctx.clone());
-        let p = Palette::from_dark(true);
-        apply_theme(&cc.egui_ctx, &p);
+        let initial_dark = cc
+            .egui_ctx
+            .input(|i| !matches!(i.raw.system_theme, Some(egui::Theme::Light)));
+        let p = Palette::from_dark(initial_dark);
+        apply_theme(&cc.egui_ctx, &p, ThemeMode::System);
 
         Self {
             engine,
@@ -374,11 +379,13 @@ impl DevPanelApp {
             service_search: String::new(),
             new_profile_service_filter: String::new(),
             service_status_filter: ServiceFilterMode::All,
+            sidebar_collapsed: false,
             drawer_open: false,
             drawer_tab: DrawerTab::ServiceLogs,
             drawer_service_id: None,
             drawer_search: String::new(),
             drawer_stream_filter: None,
+            drawer_auto_scroll: true,
             drawer_logs: Vec::new(),
             merged_logs: Vec::new(),
             workbench_logs: Vec::new(),
@@ -442,7 +449,7 @@ impl DevPanelApp {
             new_profile_desc: String::new(),
             new_profile_services: BTreeSet::new(),
             toasts: Vec::new(),
-            applied_dark: Some(true),
+            applied_dark: Some(initial_dark),
             explorer: FileExplorerState::default(),
             apps_state: AppsState::default(),
             workspaces_state: WorkspacesState::default(),
@@ -498,7 +505,7 @@ impl DevPanelApp {
                 EngineEvent::Snapshot(snap) => {
                     let palette = Palette::resolve(snap.config.general.theme, system_dark);
                     if self.applied_dark != Some(palette.dark) {
-                        apply_theme(ctx, &palette);
+                        apply_theme(ctx, &palette, snap.config.general.theme);
                         self.applied_dark = Some(palette.dark);
                     }
                     // Only sync http_port_draft when the saved config value actually changes,
@@ -620,7 +627,10 @@ impl DevPanelApp {
                 }
             }
         }
-        self.toasts.retain(|t| t.created.elapsed().as_secs() < 5);
+        self.toasts.retain(|t| {
+            let ttl = if t.is_error { 9 } else { 5 };
+            t.created.elapsed().as_secs() < ttl
+        });
         if let Some((_, ts)) = &self.busy_label
             && ts.elapsed().as_secs() > 15
         {
@@ -794,6 +804,27 @@ impl DevPanelApp {
                 reveal_window(self);
                 self.drawer_open = !self.drawer_open;
             }
+            AppMenuAction::ToggleSidebar => {
+                reveal_window(self);
+                self.sidebar_collapsed = !self.sidebar_collapsed;
+            }
+            AppMenuAction::ShowWindow => {
+                reveal_window(self);
+            }
+            AppMenuAction::CloseWindow => {
+                let close_to_tray = self
+                    .snap
+                    .as_ref()
+                    .map(|s| s.config.general.close_to_tray)
+                    .unwrap_or(true);
+                if close_to_tray {
+                    self.window_visible = false;
+                    self.cmd_palette_open = false;
+                    self.launcher.open = false;
+                } else {
+                    self.request_quit();
+                }
+            }
             AppMenuAction::StartAll => {
                 let _ = self.engine.send(EngineCommand::StartAll);
             }
@@ -829,10 +860,43 @@ impl DevPanelApp {
         let has_native_menu = self.app_menu.is_some();
         let mut open_picker = false;
         ctx.input(|i| {
-            let cmd = i.modifiers.command || i.modifiers.ctrl;
+            let cmd = if cfg!(target_os = "macos") {
+                i.modifiers.command
+            } else {
+                i.modifiers.command || i.modifiers.ctrl
+            };
             let shift = i.modifiers.shift;
             if i.key_pressed(egui::Key::Escape) {
-                self.cmd_palette_open = false;
+                if self.cmd_palette_open {
+                    self.cmd_palette_open = false;
+                } else if self.launcher.open {
+                    self.launcher.open = false;
+                } else if self.onboarding_force_open {
+                    self.onboarding_force_open = false;
+                } else if self.lan_modal.is_some() {
+                    self.lan_modal = None;
+                } else if self.conflict_modal.is_some() {
+                    self.conflict_modal = None;
+                } else if self.confirm_delete.is_some() {
+                    self.confirm_delete = None;
+                } else if self.service_editor.is_some() {
+                    self.service_editor = None;
+                } else if self.action_editor.is_some() {
+                    self.action_editor = None;
+                } else if self.sys_service_editor.is_some() {
+                    self.sys_service_editor = None;
+                } else if self.group_modal_open {
+                    self.group_modal_open = false;
+                    self.new_group_name.clear();
+                } else if self.profile_modal_open {
+                    self.profile_modal_open = false;
+                    self.new_profile_service_filter.clear();
+                } else if self.quit_modal_open {
+                    self.quit_modal_open = false;
+                }
+            }
+            if cmd && i.key_pressed(egui::Key::Backslash) {
+                self.sidebar_collapsed = !self.sidebar_collapsed;
             }
             if cmd && shift && i.key_pressed(egui::Key::L) {
                 self.active_view = NavView::Ports;
@@ -916,7 +980,7 @@ impl DevPanelApp {
         self.last_log_poll = Instant::now();
         if self.drawer_open
             && self.drawer_tab == DrawerTab::ServiceLogs
-            && self.log_auto_scroll
+            && self.drawer_auto_scroll
             && let Some(ref sid) = self.drawer_service_id
         {
             let _ = self.engine.send(EngineCommand::QueryLogs {
@@ -1319,10 +1383,10 @@ impl eframe::App for DevPanelApp {
             .snap
             .as_ref()
             .map(|s| s.config.general.theme)
-            .unwrap_or(ThemeMode::Dark);
+            .unwrap_or(ThemeMode::System);
         let p = Palette::resolve(mode, system_dark);
         if self.applied_dark != Some(p.dark) {
-            apply_theme(&ctx, &p);
+            apply_theme(&ctx, &p, mode);
             self.applied_dark = Some(p.dark);
         }
 
@@ -1362,86 +1426,148 @@ impl eframe::App for DevPanelApp {
             || self.utils_state.public_ip_rx.is_some()
             || self.utils_state.sys_rx.is_some()
             || self.update_state.rx.is_some();
-        let streaming_logs =
-            (self.drawer_open && self.drawer_tab == DrawerTab::ServiceLogs && self.log_auto_scroll)
-                || (self.active_view == NavView::Services
-                    && self.services_tab == ServicesTab::LiveLogs
-                    && self.log_auto_scroll);
+        let streaming_logs = (self.drawer_open
+            && self.drawer_tab == DrawerTab::ServiceLogs
+            && self.drawer_auto_scroll)
+            || (self.active_view == NavView::Services
+                && self.services_tab == ServicesTab::LiveLogs
+                && self.log_auto_scroll);
         let interval_ms = if !self.window_visible {
             1000
-        } else if any_bg_job || streaming_logs || any_active_service || !self.toasts.is_empty() {
+        } else if any_bg_job || streaming_logs || !self.toasts.is_empty() {
             250
+        } else if any_active_service {
+            750
         } else {
             1000
         };
         ctx.request_repaint_after(std::time::Duration::from_millis(interval_ms));
 
-        // --- Sidebar (236pt macOS HIG source list) ---
-        egui::Panel::left("devpanel_sidebar")
+        let vp = ctx.content_rect().size();
+        let compact_sidebar = self.sidebar_collapsed || vp.x < 960.0;
+        let sidebar_w = if compact_sidebar { 58.0 } else { 228.0 };
+
+        // --- Sidebar (Responsive: 228pt source list, auto-compacts to 58pt rail on narrow screens) ---
+        let sidebar_resp = egui::Panel::left("devpanel_sidebar")
             .resizable(false)
-            .exact_size(236.0)
+            .exact_size(sidebar_w)
             .frame(
                 egui::Frame::new()
                     .fill(p.bg_sidebar)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .inner_margin(Margin::symmetric(12, 14)),
+                    .inner_margin(if compact_sidebar {
+                        Margin::symmetric(8, 12)
+                    } else {
+                        Margin::symmetric(12, 14)
+                    }),
             )
-            .show(ui, |ui| self.render_sidebar(ui, &p));
+            .show(ui, |ui| self.render_sidebar(ui, &p, compact_sidebar));
+        let sr = sidebar_resp.response.rect;
+        ctx.layer_painter(egui::LayerId::background()).line_segment(
+            [
+                egui::pos2(sr.right(), sr.top()),
+                egui::pos2(sr.right(), sr.bottom()),
+            ],
+            Stroke::new(1.0, p.border),
+        );
 
         // --- Bottom Output Drawer ---
         if self.drawer_open {
-            egui::Panel::bottom("devpanel_drawer")
+            let max_drawer = (vp.y * 0.55).max(160.0);
+            let def_drawer = (vp.y * 0.30).clamp(140.0, 240.0);
+            let drawer_resp = egui::Panel::bottom("devpanel_drawer")
                 .resizable(true)
-                .default_size(220.0)
+                .default_size(def_drawer)
                 .min_size(140.0)
+                .max_size(max_drawer)
                 .frame(
                     egui::Frame::new()
                         .fill(p.bg_drawer)
-                        .stroke(Stroke::new(1.0, p.border))
                         .inner_margin(Margin::same(10)),
                 )
                 .show(ui, |ui| self.render_drawer(ui, &p));
+            let dr = drawer_resp.response.rect;
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::new("drawer_top_border"),
+            ))
+            .line_segment(
+                [
+                    egui::pos2(dr.left(), dr.top()),
+                    egui::pos2(dr.right(), dr.top()),
+                ],
+                Stroke::new(1.0, p.drawer_border),
+            );
         }
 
         // --- Top Toolbar ---
-        egui::Panel::top("devpanel_topbar")
-            .exact_size(54.0)
+        let top_h = if vp.x < 780.0 { 50.0 } else { 52.0 };
+        let top_resp = egui::Panel::top("devpanel_topbar")
+            .exact_size(top_h)
             .frame(
                 egui::Frame::new()
                     .fill(p.bg_canvas)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .inner_margin(Margin::symmetric(20, 10)),
+                    .inner_margin(Margin::symmetric(if vp.x < 960.0 { 14 } else { 20 }, 10)),
             )
             .show(ui, |ui| self.render_topbar(ui, &p));
+        let tr = top_resp.response.rect;
+        ctx.layer_painter(egui::LayerId::background()).line_segment(
+            [
+                egui::pos2(tr.left(), tr.bottom()),
+                egui::pos2(tr.right(), tr.bottom()),
+            ],
+            Stroke::new(1.0, p.border),
+        );
 
         // --- Central Workspace ---
+        let margin_x = if vp.x < 960.0 { 14 } else { 24 };
+        let margin_y = if vp.y < 680.0 { 14 } else { 20 };
+        let cap_width = match self.active_view {
+            NavView::Files | NavView::Processes | NavView::Ports | NavView::Storage => f32::MAX,
+            NavView::Services if self.services_tab == ServicesTab::LiveLogs => f32::MAX,
+            _ => 1360.0,
+        };
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(p.bg_canvas)
-                    .inner_margin(Margin::symmetric(24, 20)),
+                    .inner_margin(Margin::symmetric(margin_x, margin_y)),
             )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
+                    .id_salt(("central_scroll", self.active_view as u8))
                     .auto_shrink([false, false])
-                    .show(ui, |ui| match self.active_view {
-                        NavView::Overview => views_overview::render_overview(self, ui, &p),
-                        NavView::Files => views_files::render_file_explorer(self, ui, &p),
-                        NavView::Projects => views_overview::render_projects(self, ui, &p),
-                        NavView::Services => views_services::render_services(self, ui, &p),
-                        NavView::Workspaces => views_productivity::render_workspaces(self, ui, &p),
-                        NavView::Processes => views_monitor::render_processes(self, ui, &p),
-                        NavView::Ports => views_services::render_ports(self, ui, &p),
-                        NavView::Apps => views_productivity::render_apps_manager(self, ui, &p),
-                        NavView::Clipboard => {
-                            views_productivity::render_clipboard_manager(self, ui, &p)
-                        }
-                        NavView::Environment => views_monitor::render_environment(self, ui, &p),
-                        NavView::Storage => views_monitor::render_storage(self, ui, &p),
-                        NavView::FileUtils => views_utilities::render_file_utils(self, ui, &p),
-                        NavView::SystemUtils => views_utilities::render_system_utils(self, ui, &p),
-                        NavView::Activity => views_settings::render_activity(self, ui, &p),
-                        NavView::Settings => views_settings::render_settings(self, ui, &p),
+                    .show(ui, |ui| {
+                        crate::design_system::max_content_frame(ui, cap_width, |ui| {
+                            match self.active_view {
+                                NavView::Overview => views_overview::render_overview(self, ui, &p),
+                                NavView::Files => views_files::render_file_explorer(self, ui, &p),
+                                NavView::Projects => views_overview::render_projects(self, ui, &p),
+                                NavView::Services => views_services::render_services(self, ui, &p),
+                                NavView::Workspaces => {
+                                    views_productivity::render_workspaces(self, ui, &p)
+                                }
+                                NavView::Processes => views_monitor::render_processes(self, ui, &p),
+                                NavView::Ports => views_services::render_ports(self, ui, &p),
+                                NavView::Apps => {
+                                    views_productivity::render_apps_manager(self, ui, &p)
+                                }
+                                NavView::Clipboard => {
+                                    views_productivity::render_clipboard_manager(self, ui, &p)
+                                }
+                                NavView::Environment => {
+                                    views_monitor::render_environment(self, ui, &p)
+                                }
+                                NavView::Storage => views_monitor::render_storage(self, ui, &p),
+                                NavView::FileUtils => {
+                                    views_utilities::render_file_utils(self, ui, &p)
+                                }
+                                NavView::SystemUtils => {
+                                    views_utilities::render_system_utils(self, ui, &p)
+                                }
+                                NavView::Activity => views_settings::render_activity(self, ui, &p),
+                                NavView::Settings => views_settings::render_settings(self, ui, &p),
+                            }
+                        });
                     });
             });
 
@@ -1453,14 +1579,18 @@ impl eframe::App for DevPanelApp {
 }
 
 impl DevPanelApp {
-    fn render_sidebar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    fn render_sidebar(&mut self, ui: &mut egui::Ui, p: &Palette, compact: bool) {
         let counts = self.counts();
+        if compact {
+            self.render_sidebar_compact(ui, p, &counts);
+            return;
+        }
 
-        // Brand mark
+        // Brand mark + collapse button
         ui.horizontal(|ui| {
             let (ir, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
             ui.painter()
-                .rect_filled(ir, CornerRadius::same(7), p.accent);
+                .rect_filled(ir, CornerRadius::same(7), p.accent_fill);
             crate::design_system::paint_icon(
                 ui.painter(),
                 egui::Rect::from_center_size(ir.center(), egui::vec2(15.0, 15.0)),
@@ -1473,6 +1603,19 @@ impl DevPanelApp {
                     .strong()
                     .color(p.text_primary),
             );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon_button(
+                    ui,
+                    p,
+                    Icon::ArrowLeft,
+                    "Collapse sidebar (Cmd+\\)",
+                    Some(p.text_muted),
+                )
+                .clicked()
+                {
+                    self.sidebar_collapsed = true;
+                }
+            });
         });
 
         ui.add_space(SPACE_MD);
@@ -1547,20 +1690,21 @@ impl DevPanelApp {
         ui.add_space(SPACE_MD);
 
         // Scrollable navigation body so the sidebar never clips on compact heights (e.g. 620pt).
-        let footer_reserve = if counts.unapproved > 0 { 64.0 } else { 42.0 };
+        let footer_reserve = if counts.unapproved > 0 { 78.0 } else { 52.0 };
         let nav_height = (ui.available_height() - footer_reserve).max(120.0);
         egui::ScrollArea::vertical()
             .id_salt("sidebar_nav_scroll")
             .auto_shrink([false, false])
             .max_height(nav_height)
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.5;
                 ui.label(
                     RichText::new("NAVIGATION")
                         .size(TEXT_CAPTION)
                         .strong()
                         .color(p.text_muted),
                 );
-                ui.add_space(SPACE_XS);
+                ui.add_space(2.0);
 
                 let running_badge = (counts.running > 0).then(|| counts.running.to_string());
                 let project_badge =
@@ -1821,11 +1965,9 @@ impl DevPanelApp {
                     self.active_view = NavView::Settings;
                 }
 
-                // Start Profiles quick launch
-                if let Some(snap) = self.snap.clone()
-                    && !snap.profiles.is_empty()
-                {
-                    ui.add_space(SPACE_LG);
+                // Start Profiles quick launch (always show header so first profile is discoverable)
+                if let Some(snap) = self.snap.clone() {
+                    ui.add_space(SPACE_SM);
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("PROFILES")
@@ -1841,47 +1983,212 @@ impl DevPanelApp {
                             }
                         });
                     });
-                    for prof in snap.profiles.iter().take(4) {
-                        if nav_item(ui, p, Icon::Play, &prof.name, false, None, None)
-                            .on_hover_text(
-                                prof.description
-                                    .as_deref()
-                                    .unwrap_or("Launch start profile"),
-                            )
-                            .clicked()
+                    if snap.profiles.is_empty() {
+                        if nav_item(
+                            ui,
+                            p,
+                            Icon::Plus,
+                            "New Profile…",
+                            false,
+                            None,
+                            Some(p.text_muted),
+                        )
+                        .clicked()
                         {
-                            let _ = self.engine.send(EngineCommand::StartProfile {
-                                profile_id: prof.id.clone(),
-                            });
+                            self.profile_modal_open = true;
+                        }
+                    } else {
+                        for prof in snap.profiles.iter().take(4) {
+                            if nav_item(ui, p, Icon::Play, &prof.name, false, None, None)
+                                .on_hover_text(
+                                    prof.description
+                                        .as_deref()
+                                        .unwrap_or("Launch start profile"),
+                                )
+                                .clicked()
+                            {
+                                let _ = self.engine.send(EngineCommand::StartProfile {
+                                    profile_id: prof.id.clone(),
+                                });
+                            }
                         }
                     }
                 }
             }); // end sidebar_nav_scroll
 
-        // Pinned footer: Quick Add Project + subtle status
+        // Pinned footer: hairline separator + full-width Add Project button + review alert
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
             ui.add_space(2.0);
-            if secondary_button(ui, p, Some(Icon::Plus), "Add Project")
-                .on_hover_text("Add a local project folder (Cmd+O)")
-                .clicked()
-            {
+            let w = ui.available_width();
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::click());
+            let resp = resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Add a local project folder (Cmd+O)");
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Add Project")
+            });
+            let bg = if resp.is_pointer_button_down_on() {
+                p.border_strong.linear_multiply(0.9)
+            } else if resp.hovered() {
+                if p.dark {
+                    Color32::from_rgb(52, 60, 74)
+                } else {
+                    Color32::from_rgb(228, 232, 240)
+                }
+            } else {
+                p.bg_elevated
+            };
+            ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(7),
+                Stroke::new(
+                    if resp.has_focus() { 2.0 } else { 1.0 },
+                    if resp.has_focus() { p.accent } else { p.border },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            let galley = ui.painter().layout_no_wrap(
+                "Add Project".to_string(),
+                egui::FontId::proportional(TEXT_META),
+                p.text_primary,
+            );
+            let total_w = 18.0 + galley.size().x;
+            let start_x = rect.center().x - total_w * 0.5;
+            crate::design_system::paint_icon(
+                ui.painter(),
+                egui::Rect::from_center_size(
+                    egui::pos2(start_x + 6.5, rect.center().y),
+                    egui::vec2(13.0, 13.0),
+                ),
+                Icon::Plus,
+                p.text_primary,
+            );
+            ui.painter().galley(
+                egui::pos2(start_x + 18.0, rect.center().y - galley.size().y * 0.5),
+                galley,
+                p.text_primary,
+            );
+            if resp.clicked() {
                 self.open_folder_picker_add_project();
             }
             if counts.unapproved > 0 {
                 ui.add_space(SPACE_XS);
-                if ui
-                    .selectable_label(
-                        false,
-                        RichText::new(format!("{} command(s) to review", counts.unapproved))
-                            .size(TEXT_META)
-                            .color(p.warn),
-                    )
-                    .clicked()
-                {
+                let resp = ui
+                    .horizontal(|ui| {
+                        draw_icon(ui, Icon::Shield, 12.5, p.warn);
+                        ui.selectable_label(
+                            false,
+                            RichText::new(format!("{} command(s) to review", counts.unapproved))
+                                .size(TEXT_META)
+                                .color(p.warn),
+                        )
+                    })
+                    .inner;
+                if resp.clicked() {
                     self.active_view = NavView::Services;
                     self.services_tab = ServicesTab::ProjectServices;
                 }
             }
+            ui.add_space(SPACE_XS);
+            ui.separator();
+        });
+    }
+
+    fn render_sidebar_compact(&mut self, ui: &mut egui::Ui, p: &Palette, counts: &AppCounts) {
+        use crate::design_system::nav_item_compact;
+        ui.vertical_centered(|ui| {
+            let (ir, resp) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
+            ui.painter()
+                .rect_filled(ir, CornerRadius::same(7), p.accent_fill);
+            crate::design_system::paint_icon(
+                ui.painter(),
+                egui::Rect::from_center_size(ir.center(), egui::vec2(16.0, 16.0)),
+                Icon::Layers,
+                Color32::WHITE,
+            );
+            if resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Expand sidebar (Cmd+\\)")
+                .clicked()
+            {
+                self.sidebar_collapsed = false;
+            }
+            ui.add_space(SPACE_SM);
+            if nav_item_compact(
+                ui,
+                p,
+                Icon::Search,
+                "Command Palette (⌘K)",
+                self.cmd_palette_open,
+                None,
+            )
+            .clicked()
+            {
+                self.launcher.open = false;
+                self.cmd_palette_open = true;
+                self.cmd_palette_query.clear();
+                self.cmd_palette_idx = 0;
+                self.cmd_palette_focus_pending = true;
+            }
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt("sidebar_compact_scroll")
+                .max_height((ui.available_height() - 40.0).max(120.0))
+                .show(ui, |ui| {
+                    let navs = [
+                        (Icon::Overview, "Overview (Cmd+1)", NavView::Overview, None),
+                        (Icon::Projects, "Projects (Cmd+2)", NavView::Projects, None),
+                        (
+                            Icon::Services,
+                            "Services (Cmd+3)",
+                            NavView::Services,
+                            (counts.running > 0).then_some(p.ok),
+                        ),
+                        (
+                            Icon::Ports,
+                            "Ports (Cmd+4)",
+                            NavView::Ports,
+                            (counts.port_conflicts > 0).then_some(p.err),
+                        ),
+                        (
+                            Icon::Activity,
+                            "Activity (Cmd+5)",
+                            NavView::Activity,
+                            (counts.issues > 0).then_some(p.err),
+                        ),
+                        (Icon::Folder, "File Explorer", NavView::Files, None),
+                        (Icon::Layers, "Workspaces", NavView::Workspaces, None),
+                        (Icon::Copy, "Clipboard", NavView::Clipboard, None),
+                        (Icon::Apps, "Applications", NavView::Apps, None),
+                        (Icon::Cpu, "Processes", NavView::Processes, None),
+                        (Icon::Terminal, "Environment", NavView::Environment, None),
+                        (Icon::HardDrive, "Storage", NavView::Storage, None),
+                        (Icon::Sliders, "File Utilities", NavView::FileUtils, None),
+                        (Icon::Shield, "System Utilities", NavView::SystemUtils, None),
+                        (Icon::Settings, "Settings (Cmd+,)", NavView::Settings, None),
+                    ];
+                    for (ic, lbl, view, dot) in navs {
+                        if nav_item_compact(ui, p, ic, lbl, self.active_view == view, dot).clicked()
+                        {
+                            self.active_view = view;
+                            if view == NavView::Ports {
+                                let _ = self.engine.send(EngineCommand::RefreshPorts);
+                            } else if view == NavView::Processes {
+                                self.monitor_state.refresh_processes();
+                            } else if view == NavView::Services
+                                && self.services_tab == ServicesTab::LiveLogs
+                            {
+                                self.fetch_merged_logs_now();
+                            }
+                        }
+                    }
+                });
+            ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                if icon_button(ui, p, Icon::Plus, "Add Project (Cmd+O)", Some(p.accent)).clicked() {
+                    self.open_folder_picker_add_project();
+                }
+            });
         });
     }
 
@@ -1892,6 +2199,7 @@ impl DevPanelApp {
             .as_ref()
             .map(|s| s.statuses.values().filter(|st| st.lan_active).count())
             .unwrap_or(0);
+        let narrow = ui.available_width() < 680.0;
 
         ui.horizontal_centered(|ui| {
             let title = match self.active_view {
@@ -1911,23 +2219,29 @@ impl DevPanelApp {
                 NavView::Activity => "Activity",
                 NavView::Settings => "Settings",
             };
-            ui.label(
-                RichText::new(title)
-                    .size(TEXT_TITLE)
-                    .strong()
-                    .color(p.text_primary),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(title)
+                        .size(TEXT_TITLE)
+                        .strong()
+                        .color(p.text_primary),
+                )
+                .truncate(),
             );
 
-            if let Some((ref label, _)) = self.busy_label {
+            if !narrow && let Some((ref label, _)) = self.busy_label {
                 ui.add_space(SPACE_SM);
                 ui.spinner();
-                ui.label(RichText::new(label).size(TEXT_META).color(p.text_muted));
+                ui.add(
+                    egui::Label::new(RichText::new(label).size(TEXT_META).color(p.text_muted))
+                        .truncate(),
+                );
             }
-            if lan_active > 0 {
+            if lan_active > 0 && !narrow {
                 crate::design_system::status_badge(
                     ui,
                     Icon::QrCode,
-                    &format!("LAN Active ({lan_active})"),
+                    &format!("LAN ({lan_active})"),
                     p.warn,
                 );
             }
@@ -1949,31 +2263,60 @@ impl DevPanelApp {
                 {
                     self.drawer_open = !self.drawer_open;
                 }
-                if counts.running > 0
-                    && secondary_button(ui, p, Some(Icon::Stop), "Stop All").clicked()
-                {
-                    let _ = self.engine.send(EngineCommand::StopAll);
+                if counts.running > 0 {
+                    if narrow {
+                        if icon_button(ui, p, Icon::Stop, "Stop All running services", Some(p.err))
+                            .clicked()
+                        {
+                            let _ = self.engine.send(EngineCommand::StopAll);
+                        }
+                    } else if crate::design_system::danger_button(
+                        ui,
+                        p,
+                        Some(Icon::Stop),
+                        "Stop All",
+                    )
+                    .on_hover_text("Gracefully stop all running services")
+                    .clicked()
+                    {
+                        let _ = self.engine.send(EngineCommand::StopAll);
+                    }
                 }
-                if counts.total_services > counts.running
-                    && secondary_button(ui, p, Some(Icon::Play), "Start All").clicked()
-                {
-                    let _ = self.engine.send(EngineCommand::StartAll);
+                if counts.total_services > counts.running {
+                    if narrow {
+                        if icon_button(
+                            ui,
+                            p,
+                            Icon::Play,
+                            "Start All approved services",
+                            Some(p.accent),
+                        )
+                        .clicked()
+                        {
+                            let _ = self.engine.send(EngineCommand::StartAll);
+                        }
+                    } else if secondary_button(ui, p, Some(Icon::Play), "Start All")
+                        .on_hover_text("Start all approved services in dependency order")
+                        .clicked()
+                    {
+                        let _ = self.engine.send(EngineCommand::StartAll);
+                    }
                 }
-                kbd_chip(ui, p, "⌘K");
+                if icon_button(ui, p, Icon::Search, "Command Palette (Cmd+K)", None).clicked() {
+                    self.launcher.open = false;
+                    self.cmd_palette_open = true;
+                    self.cmd_palette_query.clear();
+                    self.cmd_palette_idx = 0;
+                    self.cmd_palette_focus_pending = true;
+                }
             });
         });
     }
 
     fn render_drawer(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let log_fg = Color32::from_rgb(226, 232, 240);
-        // Scope dark hover/selection fills inside the permanently dark drawer so tabs stay legible in Light Mode.
-        ui.scope(|ui| {
-            let v = ui.visuals_mut();
-            v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-            v.widgets.hovered.bg_fill = Color32::from_rgb(45, 53, 72);
-            v.widgets.hovered.weak_bg_fill = Color32::from_rgb(45, 53, 72);
-            v.widgets.active.bg_fill = Color32::from_rgb(56, 67, 92);
-            v.selection.bg_fill = Color32::from_rgb(37, 99, 235);
+        let log_fg = p.drawer_fg;
+        let narrow = ui.available_width() < 640.0;
+        crate::design_system::dark_well_scope(ui, p, |ui| {
             ui.horizontal(|ui| {
                 if ui
                     .selectable_label(
@@ -1987,7 +2330,7 @@ impl DevPanelApp {
                 if ui
                     .selectable_label(
                         self.drawer_tab == DrawerTab::ActionOutput,
-                        RichText::new(format!("Action Output ({})", self.action_runs.len()))
+                        RichText::new(format!("Actions ({})", self.action_runs.len()))
                             .color(log_fg),
                     )
                     .clicked()
@@ -1996,56 +2339,66 @@ impl DevPanelApp {
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     if icon_button(ui, p, Icon::Close, "Close drawer (Cmd+D)", Some(log_fg))
                         .clicked()
                     {
                         self.drawer_open = false;
                     }
                     if self.drawer_tab == DrawerTab::ServiceLogs {
-                        if ui.small_button("Clear").clicked()
-                            && let Some(ref sid) = self.drawer_service_id
-                        {
-                            let _ = self.engine.send(EngineCommand::ClearLogs {
-                                service_id: Some(sid.clone()),
-                            });
-                            self.drawer_logs.clear();
-                        }
+                        let can_clear =
+                            self.drawer_service_id.is_some() && !self.drawer_logs.is_empty();
+                        ui.add_enabled_ui(can_clear, |ui| {
+                            if crate::design_system::compact_button(ui, "Clear").clicked()
+                                && let Some(ref sid) = self.drawer_service_id
+                            {
+                                let _ = self.engine.send(EngineCommand::ClearLogs {
+                                    service_id: Some(sid.clone()),
+                                });
+                                self.drawer_logs.clear();
+                            }
+                        });
                         let copy_lbl = if self.is_recently_copied("drawer_logs") {
                             "Copied!"
                         } else {
                             "Copy"
                         };
-                        if ui.small_button(copy_lbl).clicked() {
-                            let text: String = self
-                                .drawer_logs
-                                .iter()
-                                .map(|l| l.plain.as_str())
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            self.copy_with_feedback(
-                                ui.ctx(),
-                                "drawer_logs",
-                                text,
-                                "Copied service logs.",
-                            );
-                        }
-                        let pause_lbl = if self.log_auto_scroll {
+                        ui.add_enabled_ui(!self.drawer_logs.is_empty(), |ui| {
+                            if crate::design_system::compact_button(ui, copy_lbl).clicked() {
+                                let text: String = self
+                                    .drawer_logs
+                                    .iter()
+                                    .map(|l| l.plain.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                self.copy_with_feedback(
+                                    ui.ctx(),
+                                    "drawer_logs",
+                                    text,
+                                    "Copied service logs.",
+                                );
+                            }
+                        });
+                        let pause_lbl = if self.drawer_auto_scroll {
                             "Pause"
                         } else {
                             "Resume"
                         };
-                        if ui.small_button(pause_lbl).clicked() {
-                            self.log_auto_scroll = !self.log_auto_scroll;
+                        if crate::design_system::compact_button(ui, pause_lbl).clicked() {
+                            self.drawer_auto_scroll = !self.drawer_auto_scroll;
                         }
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.drawer_search)
-                                .hint_text("Filter logs…")
-                                .desired_width(150.0),
-                        );
+                        if !narrow {
+                            let filter_w = (ui.available_width() * 0.45).clamp(90.0, 180.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.drawer_search)
+                                    .hint_text("Filter logs…")
+                                    .desired_width(filter_w),
+                            );
+                        }
                     } else if let Some(run_id) = self.selected_run_id.clone()
                         && let Some(exec) = self.action_runs.get(&run_id)
                         && exec.status == ActionStatus::Running
-                        && ui.small_button("Cancel Run").clicked()
+                        && crate::design_system::compact_button(ui, "Cancel Run").clicked()
                     {
                         let _ = self.engine.send(EngineCommand::CancelAction { run_id });
                     }
@@ -2055,18 +2408,19 @@ impl DevPanelApp {
 
             match self.drawer_tab {
                 DrawerTab::ServiceLogs => {
-                    egui::ScrollArea::vertical()
-                        .stick_to_bottom(self.log_auto_scroll)
+                    egui::ScrollArea::both()
+                        .id_salt("drawer_service_logs_scroll")
+                        .stick_to_bottom(self.drawer_auto_scroll)
                         .show(ui, |ui| {
                             if self.drawer_logs.is_empty() {
                                 ui.add_space(SPACE_SM);
                                 ui.horizontal(|ui| {
-                                    draw_icon(ui, Icon::Logs, 14.0, p.text_muted);
+                                    draw_icon(ui, Icon::Logs, 14.0, p.drawer_muted);
                                     ui.label(
                                         RichText::new(
                                             "Logs appear here as soon as a service prints output.",
                                         )
-                                        .color(Color32::from_rgb(160, 170, 188)),
+                                        .color(p.drawer_muted),
                                     );
                                 });
                             } else {
@@ -2083,35 +2437,32 @@ impl DevPanelApp {
                         .and_then(|id| self.action_runs.get(id))
                     {
                         ui.horizontal(|ui| {
-                            // Use bright dark-surface colors because `bg_drawer` is permanently dark even in Light Mode.
-                            let (icon, col) = match exec.status {
+                            let (icon, lbl, col) = match exec.status {
                                 ActionStatus::Running => {
-                                    (Icon::Clock, Color32::from_rgb(251, 191, 36))
+                                    (Icon::Clock, "Running", Color32::from_rgb(251, 191, 36))
                                 }
-                                ActionStatus::Succeeded => {
-                                    (Icon::Check, Color32::from_rgb(52, 211, 153))
-                                }
-                                ActionStatus::Failed | ActionStatus::Cancelled => {
-                                    (Icon::Alert, Color32::from_rgb(248, 113, 113))
+                                ActionStatus::Succeeded => (Icon::Check, "Succeeded", p.drawer_ok),
+                                ActionStatus::Failed => (Icon::Alert, "Failed", p.drawer_err),
+                                ActionStatus::Cancelled => {
+                                    (Icon::Stop, "Cancelled", p.drawer_muted)
                                 }
                             };
-                            crate::design_system::status_badge(
-                                ui,
-                                icon,
-                                &format!("{:?}", exec.status),
-                                col,
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}  —  {}",
-                                    exec.action_name, exec.command_display
-                                ))
-                                .color(Color32::from_rgb(203, 213, 225))
-                                .monospace()
-                                .size(12.0),
-                            );
+                            crate::design_system::status_badge(ui, icon, lbl, col);
+                            let summary =
+                                format!("{}  —  {}", exec.action_name, exec.command_display);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&summary)
+                                        .color(p.drawer_fg)
+                                        .monospace()
+                                        .size(12.0),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(summary);
                         });
-                        egui::ScrollArea::vertical()
+                        egui::ScrollArea::both()
+                            .id_salt("drawer_action_output_scroll")
                             .stick_to_bottom(true)
                             .show(ui, |ui| {
                                 for entry in &exec.output_lines {
@@ -2121,7 +2472,7 @@ impl DevPanelApp {
                     } else {
                         ui.label(
                             RichText::new("Run any project action to watch its live output here.")
-                                .color(Color32::from_rgb(160, 170, 188)),
+                                .color(p.drawer_muted),
                         );
                     }
                 }
@@ -2129,15 +2480,19 @@ impl DevPanelApp {
         });
     }
 
-    fn render_toasts(&self, ctx: &egui::Context, p: &Palette) {
+    fn render_toasts(&mut self, ctx: &egui::Context, p: &Palette) {
         if self.toasts.is_empty() {
             return;
         }
+        let max_w = (ctx.content_rect().width() - 36.0).clamp(200.0, 380.0);
+        let bottom_offset = if self.drawer_open { -250.0 } else { -18.0 };
+        let mut dismiss_idx = None;
         egui::Area::new(egui::Id::new("devpanel_toasts"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-18.0, -18.0))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-18.0, bottom_offset))
             .show(ctx, |ui| {
                 ui.vertical(|ui| {
-                    for toast in &self.toasts {
+                    for (idx, toast) in self.toasts.iter().enumerate() {
                         let col = if toast.is_error { p.err } else { p.ok };
                         let ic = if toast.is_error {
                             Icon::Alert
@@ -2146,12 +2501,13 @@ impl DevPanelApp {
                         };
                         egui::Frame::new()
                             .fill(p.bg_card)
-                            .stroke(Stroke::new(1.0, col.linear_multiply(0.8)))
+                            .stroke(Stroke::new(1.0, col.linear_multiply(0.75)))
                             .corner_radius(CornerRadius::same(9))
                             .inner_margin(Margin::symmetric(12, 9))
+                            .shadow(ctx.global_style().visuals.popup_shadow)
                             .show(ui, |ui| {
-                                ui.set_max_width(380.0);
-                                ui.horizontal(|ui| {
+                                ui.set_max_width(max_w);
+                                ui.horizontal_top(|ui| {
                                     draw_icon(ui, ic, 14.0, col);
                                     ui.add(
                                         egui::Label::new(
@@ -2161,10 +2517,297 @@ impl DevPanelApp {
                                         )
                                         .wrap(),
                                     );
+                                    if icon_button(
+                                        ui,
+                                        p,
+                                        Icon::Close,
+                                        "Dismiss",
+                                        Some(p.text_muted),
+                                    )
+                                    .clicked()
+                                    {
+                                        dismiss_idx = Some(idx);
+                                    }
                                 });
                             });
                     }
                 });
             });
+        if let Some(i) = dismiss_idx
+            && i < self.toasts.len()
+        {
+            self.toasts.remove(i);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use devpanel_core::config::AppPaths;
+    use devpanel_core::runtime::spawn_engine;
+
+    #[test]
+    fn render_all_sidebar_views_and_modals_no_deadlock() {
+        let dir = std::env::temp_dir().join(format!("devpanel_ui_test_{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let paths = AppPaths::from_override_root(dir.clone());
+        let (engine, events) = spawn_engine(paths).expect("spawn test engine");
+        let ctx = egui::Context::default();
+        let (_tx, menu_rx) = std::sync::mpsc::channel();
+        let (bg_toast_tx, bg_toast_rx) = std::sync::mpsc::channel();
+
+        let mut app = DevPanelApp {
+            engine,
+            events,
+            app_menu: None,
+            menu_rx,
+            tray: None,
+            snap: None,
+            active_view: NavView::Overview,
+            projects_tab: ProjectsTab::Workspace,
+            services_tab: ServicesTab::ProjectServices,
+            activity_tab: ActivityTab::Events,
+            settings_section: SettingsSection::General,
+            selected_project_id: None,
+            project_search: String::new(),
+            project_group_filter: None,
+            service_search: String::new(),
+            new_profile_service_filter: String::new(),
+            service_status_filter: ServiceFilterMode::All,
+            sidebar_collapsed: false,
+            drawer_open: true,
+            drawer_tab: DrawerTab::ServiceLogs,
+            drawer_service_id: None,
+            drawer_search: String::new(),
+            drawer_stream_filter: None,
+            drawer_auto_scroll: true,
+            drawer_logs: Vec::new(),
+            merged_logs: Vec::new(),
+            workbench_logs: Vec::new(),
+            expo_qr_show_http: false,
+            expo_info_cache: BTreeMap::new(),
+            workbench_cache: BTreeMap::new(),
+            bg_toast_tx,
+            bg_toast_rx,
+            log_search: String::new(),
+            log_regex: false,
+            log_stream_filter: None,
+            log_selected_services: BTreeSet::new(),
+            log_auto_scroll: true,
+            action_runs: BTreeMap::new(),
+            selected_run_id: None,
+            last_log_poll: Instant::now(),
+            env_views: BTreeMap::new(),
+            revealed_env_keys: BTreeSet::new(),
+            port_search: String::new(),
+            port_only_conflicts: false,
+            port_check_input: "3000".into(),
+            port_check_result: None,
+            history_zsh: true,
+            history_bash: true,
+            history_sessions: false,
+            history_filter_verified_only: false,
+            history_report: None,
+            folder_scan_results: Vec::new(),
+            selected_history_cmds: BTreeMap::new(),
+            reveal_mcp_token: false,
+            http_port_draft: "39742".into(),
+            last_synced_mcp_port: None,
+            notify_on_crash: true,
+            notify_on_approval: true,
+            notify_on_port_conflict: true,
+            cached_login_item: None,
+            cached_keychain_mcp: None,
+            cached_permissions: None,
+            update_state: UpdateUiState::default(),
+            busy_label: None,
+            copied_key: None,
+            cmd_palette_open: false,
+            cmd_palette_query: String::new(),
+            cmd_palette_idx: 0,
+            cmd_palette_focus_pending: false,
+            onboarding_step: 0,
+            onboarding_force_open: false,
+            quit_modal_open: false,
+            allow_real_close: false,
+            window_visible: true,
+            service_editor: None,
+            action_editor: None,
+            sys_service_editor: None,
+            lan_modal: None,
+            conflict_modal: None,
+            confirm_delete: None,
+            group_modal_open: false,
+            new_group_name: String::new(),
+            profile_modal_open: false,
+            new_profile_name: String::new(),
+            new_profile_desc: String::new(),
+            new_profile_services: BTreeSet::new(),
+            toasts: vec![ToastItem {
+                message: "smoke".into(),
+                is_error: false,
+                created: Instant::now(),
+            }],
+            applied_dark: Some(true),
+            explorer: FileExplorerState::default(),
+            apps_state: AppsState::default(),
+            workspaces_state: WorkspacesState::default(),
+            launcher: LauncherState::default(),
+            clipboard_ui: ClipboardUiState::default(),
+            clipboard_store: ClipboardStore::new(ClipboardSettings::default()),
+            clipboard_watcher: ClipboardWatcher::new(),
+            monitor_state: MonitorState::default(),
+            utils_state: UtilitiesState::default(),
+            hotkey_bridge: None,
+            hotkeys_initialized: true,
+            clipboard_loaded: true,
+        };
+
+        // Wait briefly for initial snapshot from Tokio runtime
+        for _ in 0..50 {
+            app.drain_events(&ctx);
+            if app.snap.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let views = [
+            NavView::Overview,
+            NavView::Projects,
+            NavView::Services,
+            NavView::Ports,
+            NavView::Activity,
+            NavView::Files,
+            NavView::Workspaces,
+            NavView::Clipboard,
+            NavView::Apps,
+            NavView::Processes,
+            NavView::Environment,
+            NavView::Storage,
+            NavView::FileUtils,
+            NavView::SystemUtils,
+            NavView::Settings,
+        ];
+        let settings_sections = [
+            SettingsSection::General,
+            SettingsSection::Appearance,
+            SettingsSection::Shortcuts,
+            SettingsSection::Permissions,
+            SettingsSection::Environment,
+            SettingsSection::Runtimes,
+            SettingsSection::Notifications,
+            SettingsSection::SecurityPrivacy,
+            SettingsSection::McpIntegration,
+            SettingsSection::Updates,
+            SettingsSection::Advanced,
+            SettingsSection::About,
+        ];
+        for (dark, (w, h)) in [(true, (1220.0, 760.0)), (false, (720.0, 560.0))] {
+            let p = Palette::from_dark(dark);
+            for view in views {
+                app.active_view = view;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(w, h),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| {
+                    let c = ui.ctx().clone();
+                    let _ = egui::Panel::left("test_sb")
+                        .exact_size(228.0)
+                        .show(ui, |ui| {
+                            app.render_sidebar(ui, &p, w < 960.0);
+                        });
+                    let _ = egui::Panel::bottom("test_dr").show(ui, |ui| {
+                        app.render_drawer(ui, &p);
+                    });
+                    let _ = egui::Panel::top("test_tb").show(ui, |ui| {
+                        app.render_topbar(ui, &p);
+                    });
+                    let _ = egui::CentralPanel::default().show(ui, |ui| match view {
+                        NavView::Overview => views_overview::render_overview(&mut app, ui, &p),
+                        NavView::Files => views_files::render_file_explorer(&mut app, ui, &p),
+                        NavView::Projects => views_overview::render_projects(&mut app, ui, &p),
+                        NavView::Services => views_services::render_services(&mut app, ui, &p),
+                        NavView::Workspaces => {
+                            views_productivity::render_workspaces(&mut app, ui, &p)
+                        }
+                        NavView::Processes => views_monitor::render_processes(&mut app, ui, &p),
+                        NavView::Ports => views_services::render_ports(&mut app, ui, &p),
+                        NavView::Apps => views_productivity::render_apps_manager(&mut app, ui, &p),
+                        NavView::Clipboard => {
+                            views_productivity::render_clipboard_manager(&mut app, ui, &p)
+                        }
+                        NavView::Environment => views_monitor::render_environment(&mut app, ui, &p),
+                        NavView::Storage => views_monitor::render_storage(&mut app, ui, &p),
+                        NavView::FileUtils => views_utilities::render_file_utils(&mut app, ui, &p),
+                        NavView::SystemUtils => {
+                            views_utilities::render_system_utils(&mut app, ui, &p)
+                        }
+                        NavView::Activity => views_settings::render_activity(&mut app, ui, &p),
+                        NavView::Settings => views_settings::render_settings(&mut app, ui, &p),
+                    });
+                    app.launcher.open = true;
+                    views_productivity::render_quick_launcher(&mut app, &c, &p);
+                    app.launcher.open = false;
+                    app.cmd_palette_open = true;
+                    modals::render_all_modals(&mut app, &c, &p);
+                    app.cmd_palette_open = false;
+                    app.render_toasts(&c, &p);
+                });
+            }
+            // Exercise secondary tabs and modals across every module.
+            for tab in [ProjectsTab::Workspace, ProjectsTab::Discover] {
+                app.projects_tab = tab;
+                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    views_overview::render_projects(&mut app, ui, &p);
+                });
+            }
+            for tab in [
+                ServicesTab::ProjectServices,
+                ServicesTab::SystemAndDocker,
+                ServicesTab::LiveLogs,
+            ] {
+                app.services_tab = tab;
+                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    views_services::render_services(&mut app, ui, &p);
+                });
+            }
+            for tab in [ActivityTab::Events, ActivityTab::HealthDoctor] {
+                app.activity_tab = tab;
+                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    views_settings::render_activity(&mut app, ui, &p);
+                });
+            }
+            for sec in settings_sections {
+                app.settings_section = sec;
+                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    views_settings::render_settings(&mut app, ui, &p);
+                });
+            }
+            app.drawer_tab = DrawerTab::ActionOutput;
+            app.onboarding_force_open = true;
+            app.quit_modal_open = true;
+            app.group_modal_open = true;
+            app.profile_modal_open = true;
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let c = ui.ctx().clone();
+                let _ = egui::Panel::bottom("test_dr_act").show(ui, |ui| {
+                    app.render_drawer(ui, &p);
+                });
+                onboarding::render_onboarding_wizard(&mut app, &c, &p);
+                modals::render_all_modals(&mut app, &c, &p);
+            });
+            app.drawer_tab = DrawerTab::ServiceLogs;
+            app.onboarding_force_open = false;
+            app.quit_modal_open = false;
+            app.group_modal_open = false;
+            app.profile_modal_open = false;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

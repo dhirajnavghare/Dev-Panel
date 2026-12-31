@@ -257,17 +257,25 @@ pub fn render_processes(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
     rows.truncate(120);
 
     card(p).show(ui, |ui| {
-        egui::ScrollArea::vertical()
-            .max_height(500.0)
+        let compact_proc = ui.available_width() < 640.0;
+        let max_h = (ui.available_height() - 40.0).clamp(220.0, 560.0);
+        egui::ScrollArea::both()
+            .id_salt("proc_table_scroll")
+            .max_height(max_h)
             .show(ui, |ui| {
                 egui::Grid::new("proc_table_grid")
                     .striped(true)
-                    .num_columns(7)
+                    .num_columns(if compact_proc { 5 } else { 7 })
                     .spacing([14.0, 6.0])
                     .show(ui, |ui| {
-                        for hdr in ["PID", "PPID", "Name", "Owner", "CPU", "Memory", "Action"] {
+                        let hdrs: &[&str] = if compact_proc {
+                            &["PID", "Name", "CPU", "Memory", "Action"]
+                        } else {
+                            &["PID", "PPID", "Name", "Owner", "CPU", "Memory", "Action"]
+                        };
+                        for hdr in hdrs {
                             ui.label(
-                                RichText::new(hdr)
+                                RichText::new(*hdr)
                                     .strong()
                                     .size(TEXT_CAPTION)
                                     .color(p.text_muted),
@@ -280,24 +288,30 @@ pub fn render_processes(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                                     .monospace()
                                     .size(TEXT_META),
                             );
-                            ui.label(
-                                RichText::new(
-                                    pr.ppid.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
-                                )
-                                .monospace()
-                                .size(TEXT_CAPTION)
-                                .color(p.text_muted),
-                            );
+                            if !compact_proc {
+                                ui.label(
+                                    RichText::new(
+                                        pr.ppid
+                                            .map(|v| v.to_string())
+                                            .unwrap_or_else(|| "—".into()),
+                                    )
+                                    .monospace()
+                                    .size(TEXT_CAPTION)
+                                    .color(p.text_muted),
+                                );
+                            }
                             ui.add(
                                 egui::Label::new(RichText::new(&pr.name).size(TEXT_BODY).strong())
                                     .truncate(),
                             )
                             .on_hover_text(pr.exe_path.as_deref().unwrap_or("No path info"));
-                            ui.label(
-                                RichText::new(&pr.owner)
-                                    .size(TEXT_CAPTION)
-                                    .color(p.text_muted),
-                            );
+                            if !compact_proc {
+                                ui.label(
+                                    RichText::new(&pr.owner)
+                                        .size(TEXT_CAPTION)
+                                        .color(p.text_muted),
+                                );
+                            }
                             ui.label(
                                 RichText::new(format!("{:.1}%", pr.cpu_percent))
                                     .monospace()
@@ -310,10 +324,10 @@ pub fn render_processes(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                             );
                             if !pr.is_protected_system && pr.identity.is_some() {
                                 ui.horizontal(|ui| {
-                                    if ui.small_button("Stop").clicked() {
+                                    if crate::design_system::compact_button(ui, "Stop").clicked() {
                                         app.monitor_state.confirm_kill = Some((pr.clone(), false));
                                     }
-                                    if ui.small_button("Force").clicked() {
+                                    if danger_button(ui, p, None, "Force").clicked() {
                                         app.monitor_state.confirm_kill = Some((pr.clone(), true));
                                     }
                                 });
@@ -440,57 +454,64 @@ pub fn render_environment(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
     match app.monitor_state.env_tab {
         EnvTab::Tools => {
             card(p).show(ui, |ui| {
-                egui::Grid::new("dev_env_tools_grid")
-                    .striped(true)
-                    .num_columns(5)
-                    .spacing([14.0, 6.0])
+                egui::ScrollArea::horizontal()
+                    .id_salt("env_tools_scroll")
                     .show(ui, |ui| {
-                        for h in ["Stack", "Tool", "Status", "Version", "Location"] {
-                            ui.label(
-                                RichText::new(h)
-                                    .strong()
-                                    .size(TEXT_CAPTION)
-                                    .color(p.text_muted),
-                            );
-                        }
-                        ui.end_row();
-                        for t in &audit.tools {
-                            ui.label(RichText::new(&t.ecosystem).size(TEXT_META));
-                            ui.label(RichText::new(&t.tool).monospace().strong());
-                            if !t.available {
-                                status_badge(ui, Icon::Ring, "Missing", p.text_muted);
-                            } else if t.has_conflict {
-                                status_badge(ui, Icon::Alert, "Conflict", p.warn);
-                            } else {
-                                status_badge(ui, Icon::Check, "Ready", p.ok);
-                            }
-                            ui.label(
-                                RichText::new(t.version.as_deref().unwrap_or("—"))
-                                    .size(TEXT_CAPTION)
-                                    .color(p.text_secondary),
-                            );
-                            if let Some(ref exe) = t.executable {
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(exe.display().to_string())
-                                                .monospace()
-                                                .size(TEXT_CAPTION),
-                                        )
-                                        .truncate(),
+                        egui::Grid::new("dev_env_tools_grid")
+                            .striped(true)
+                            .num_columns(5)
+                            .spacing([14.0, 6.0])
+                            .show(ui, |ui| {
+                                for h in ["Stack", "Tool", "Status", "Version", "Location"] {
+                                    ui.label(
+                                        RichText::new(h)
+                                            .strong()
+                                            .size(TEXT_CAPTION)
+                                            .color(p.text_muted),
                                     );
-                                    if ui.small_button("Reveal").clicked()
-                                        && let Some(par) = exe.parent()
-                                        && let Err(e) = reveal_in_finder(par)
-                                    {
-                                        app.push_toast(format!("Reveal failed: {e}"), true);
+                                }
+                                ui.end_row();
+                                for t in &audit.tools {
+                                    ui.label(RichText::new(&t.ecosystem).size(TEXT_META));
+                                    ui.label(RichText::new(&t.tool).monospace().strong());
+                                    if !t.available {
+                                        status_badge(ui, Icon::Ring, "Missing", p.text_muted);
+                                    } else if t.has_conflict {
+                                        status_badge(ui, Icon::Alert, "Conflict", p.warn);
+                                    } else {
+                                        status_badge(ui, Icon::Check, "Ready", p.ok);
                                     }
-                                });
-                            } else {
-                                ui.label("—");
-                            }
-                            ui.end_row();
-                        }
+                                    ui.label(
+                                        RichText::new(t.version.as_deref().unwrap_or("—"))
+                                            .size(TEXT_CAPTION)
+                                            .color(p.text_secondary),
+                                    );
+                                    if let Some(ref exe) = t.executable {
+                                        let exe_str = exe.display().to_string();
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&exe_str)
+                                                        .monospace()
+                                                        .size(TEXT_CAPTION),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&exe_str);
+                                            if crate::design_system::compact_button(ui, "Reveal")
+                                                .clicked()
+                                                && let Some(par) = exe.parent()
+                                                && let Err(e) = reveal_in_finder(par)
+                                            {
+                                                app.push_toast(format!("Reveal failed: {e}"), true);
+                                            }
+                                        });
+                                    } else {
+                                        ui.label("—");
+                                    }
+                                    ui.end_row();
+                                }
+                            });
                     });
             });
             if !audit.rust_toolchains.is_empty() {
@@ -699,24 +720,46 @@ pub fn render_environment(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                             "No explicit inline env overrides found in the selected projects.",
                         );
                     } else {
-                        egui::Grid::new("env_cmp_grid")
-                            .striped(true)
-                            .num_columns(3)
+                        egui::ScrollArea::both()
+                            .id_salt("env_cmp_scroll")
+                            .max_height(360.0)
                             .show(ui, |ui| {
-                                ui.label(RichText::new("Key").strong());
-                                ui.label(RichText::new(&pl.name).strong());
-                                ui.label(RichText::new(&pr.name).strong());
-                                ui.end_row();
-                                for r in rows {
-                                    ui.label(RichText::new(&r.key).monospace());
-                                    ui.label(RichText::new(&r.left_display).monospace());
-                                    ui.label(
-                                        RichText::new(&r.right_display).monospace().color(
-                                            if r.differs { p.warn } else { p.text_secondary },
-                                        ),
-                                    );
-                                    ui.end_row();
-                                }
+                                egui::Grid::new("env_cmp_grid")
+                                    .striped(true)
+                                    .num_columns(4)
+                                    .spacing([14.0, 6.0])
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new("Key").strong().size(TEXT_CAPTION));
+                                        ui.label(
+                                            RichText::new(&pl.name).strong().size(TEXT_CAPTION),
+                                        );
+                                        ui.label(
+                                            RichText::new(&pr.name).strong().size(TEXT_CAPTION),
+                                        );
+                                        ui.label(
+                                            RichText::new("Status").strong().size(TEXT_CAPTION),
+                                        );
+                                        ui.end_row();
+                                        for r in rows {
+                                            ui.label(RichText::new(&r.key).monospace());
+                                            ui.label(RichText::new(&r.left_display).monospace());
+                                            ui.label(
+                                                RichText::new(&r.right_display).monospace().color(
+                                                    if r.differs {
+                                                        p.warn
+                                                    } else {
+                                                        p.text_secondary
+                                                    },
+                                                ),
+                                            );
+                                            if r.differs {
+                                                status_badge(ui, Icon::Alert, "Differs", p.warn);
+                                            } else {
+                                                status_badge(ui, Icon::Check, "Same", p.ok);
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
                             });
                     }
                 } else {
@@ -794,10 +837,11 @@ pub fn render_storage(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
     card(p).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Folder:").size(TEXT_META).color(p.text_muted));
+            let sw = (ui.available_width() - 280.0).clamp(140.0, 420.0);
             ui.add(
                 egui::TextEdit::singleline(&mut app.monitor_state.storage_root)
                     .font(egui::TextStyle::Monospace)
-                    .desired_width(320.0),
+                    .desired_width(sw),
             );
             if secondary_button(ui, p, Some(Icon::Folder), "Browse…").clicked()
                 && let Some(dir) = rfd::FileDialog::new().pick_folder()
@@ -877,17 +921,18 @@ pub fn render_storage(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                     )),
                 );
                 ui.add_space(SPACE_XS);
-                let avail_w = ui.available_width().max(320.0);
-                let map_h = 220.0;
+                let avail_w = ui.available_width().max(260.0);
+                let map_h = (avail_w * 0.28).clamp(200.0, 380.0);
                 let (canvas, _) =
                     ui.allocate_exact_size(vec2(avail_w, map_h), egui::Sense::hover());
+                // High-contrast opaque fills guaranteeing >= 4.5:1 with white labels in Light & Dark Mode.
                 let palette_cols = [
-                    Color32::from_rgb(59, 130, 246),
-                    Color32::from_rgb(16, 185, 129),
-                    Color32::from_rgb(245, 158, 11),
-                    Color32::from_rgb(139, 92, 246),
-                    Color32::from_rgb(14, 165, 233),
-                    Color32::from_rgb(244, 63, 94),
+                    Color32::from_rgb(29, 78, 216),
+                    Color32::from_rgb(4, 120, 87),
+                    Color32::from_rgb(180, 83, 9),
+                    Color32::from_rgb(109, 40, 217),
+                    Color32::from_rgb(3, 105, 161),
+                    Color32::from_rgb(190, 18, 60),
                 ];
                 for (i, tr) in rep.treemap.iter().enumerate() {
                     let r = Rect::from_min_size(
@@ -900,7 +945,7 @@ pub fn render_storage(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                             (tr.rect[3] * map_h - 2.0).max(2.0),
                         ),
                     );
-                    let col = palette_cols[i % palette_cols.len()].linear_multiply(0.85);
+                    let col = palette_cols[i % palette_cols.len()];
                     ui.painter().rect_filled(r, CornerRadius::same(4), col);
                     ui.painter().rect_stroke(
                         r,
@@ -908,9 +953,24 @@ pub fn render_storage(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                         Stroke::new(1.0, p.bg_card),
                         StrokeKind::Inside,
                     );
+                    let tile_resp = ui.interact(
+                        r,
+                        ui.id().with("treemap_tile").with(i),
+                        egui::Sense::hover(),
+                    );
+                    let pct = if rep.total_bytes > 0 {
+                        (tr.size_bytes as f64 / rep.total_bytes as f64) * 100.0
+                    } else {
+                        0.0
+                    };
+                    tile_resp.on_hover_text(format!(
+                        "{}\n{} ({pct:.1}%)",
+                        tr.label,
+                        format_bytes(tr.size_bytes)
+                    ));
                     if r.width() > 64.0 && r.height() > 28.0 {
-                        ui.painter().text(
-                            pos2(r.left() + 6.0, r.top() + 8.0),
+                        ui.painter().with_clip_rect(r.shrink(4.0)).text(
+                            pos2(r.left() + 6.0, r.top() + 7.0),
                             egui::Align2::LEFT_TOP,
                             format!("{}\n{}", tr.label, format_bytes(tr.size_bytes)),
                             egui::FontId::proportional(11.0),
@@ -967,7 +1027,7 @@ pub fn render_storage(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                                     app.monitor_state.confirm_trash_cache =
                                         Some(vec![dc.path.clone()]);
                                 }
-                                if ui.small_button("Reveal").clicked()
+                                if crate::design_system::compact_button(ui, "Reveal").clicked()
                                     && let Err(e) = reveal_in_finder(&dc.path)
                                 {
                                     app.push_toast(format!("Reveal failed: {e}"), true);
@@ -988,12 +1048,16 @@ pub fn render_storage(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                                 .monospace()
                                 .strong(),
                         );
-                        ui.label(
-                            RichText::new(f.path.display().to_string())
-                                .monospace()
-                                .size(TEXT_CAPTION),
-                        );
-                        if ui.small_button("Reveal").clicked()
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(f.path.display().to_string())
+                                    .monospace()
+                                    .size(TEXT_CAPTION),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(f.path.display().to_string());
+                        if crate::design_system::compact_button(ui, "Reveal").clicked()
                             && let Err(e) = reveal_in_finder(&f.path)
                         {
                             app.push_toast(format!("Reveal failed: {e}"), true);

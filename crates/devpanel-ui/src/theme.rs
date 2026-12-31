@@ -23,11 +23,23 @@ pub struct Palette {
     pub accent: Color32,
     /// Solid button fill color guaranteeing >= 4.5:1 contrast with white label text.
     pub accent_fill: Color32,
+    pub accent_fill_hover: Color32,
     pub accent_soft: Color32,
     pub ok: Color32,
     pub warn: Color32,
+    /// High-contrast orange/amber variant (used for PortConflict badges).
+    pub warn_strong: Color32,
     pub err: Color32,
     pub info: Color32,
+    // Always-dark log well tokens (ensure WCAG AA even when the app shell is Light Mode).
+    pub drawer_fg: Color32,
+    pub drawer_muted: Color32,
+    pub drawer_border: Color32,
+    pub drawer_input_bg: Color32,
+    pub drawer_hover_bg: Color32,
+    pub drawer_ok: Color32,
+    pub drawer_err: Color32,
+    pub drawer_info: Color32,
 }
 
 impl Palette {
@@ -57,11 +69,21 @@ impl Palette {
                 text_muted: Color32::from_rgb(152, 164, 184), // WCAG 2.2 AA (>= 4.5:1) on dark surfaces
                 accent: Color32::from_rgb(96, 165, 250), // WCAG AA text/icon accent on dark cards
                 accent_fill: Color32::from_rgb(37, 99, 235), // 5.17:1 with white button text
+                accent_fill_hover: Color32::from_rgb(29, 78, 216), // 6.70:1 with white
                 accent_soft: Color32::from_rgba_unmultiplied(59, 130, 246, 36),
                 ok: Color32::from_rgb(52, 211, 153),
                 warn: Color32::from_rgb(251, 191, 36),
+                warn_strong: Color32::from_rgb(251, 146, 60),
                 err: Color32::from_rgb(248, 113, 113),
                 info: Color32::from_rgb(56, 189, 248),
+                drawer_fg: Color32::from_rgb(226, 232, 240),
+                drawer_muted: Color32::from_rgb(156, 169, 190),
+                drawer_border: Color32::from_rgb(47, 54, 68),
+                drawer_input_bg: Color32::from_rgb(11, 13, 18),
+                drawer_hover_bg: Color32::from_rgb(42, 49, 64),
+                drawer_ok: Color32::from_rgb(110, 231, 183),
+                drawer_err: Color32::from_rgb(252, 165, 165),
+                drawer_info: Color32::from_rgb(147, 197, 253),
             }
         } else {
             Self {
@@ -79,11 +101,21 @@ impl Palette {
                 text_muted: Color32::from_rgb(85, 95, 114), // WCAG 2.2 AA (>= 4.5:1) on light surfaces
                 accent: Color32::from_rgb(29, 78, 216),     // WCAG AA everywhere incl. sidebar
                 accent_fill: Color32::from_rgb(29, 78, 216), // 6.70:1 with white button text
-                accent_soft: Color32::from_rgba_unmultiplied(29, 78, 216, 24),
+                accent_fill_hover: Color32::from_rgb(23, 61, 175), // 8.70:1 with white
+                accent_soft: Color32::from_rgba_unmultiplied(29, 78, 216, 22),
                 ok: Color32::from_rgb(10, 112, 75),
                 warn: Color32::from_rgb(146, 80, 6),
+                warn_strong: Color32::from_rgb(154, 52, 18),
                 err: Color32::from_rgb(185, 28, 28),
                 info: Color32::from_rgb(7, 96, 158),
+                drawer_fg: Color32::from_rgb(226, 232, 240),
+                drawer_muted: Color32::from_rgb(156, 169, 190),
+                drawer_border: Color32::from_rgb(47, 54, 68),
+                drawer_input_bg: Color32::from_rgb(14, 17, 22),
+                drawer_hover_bg: Color32::from_rgb(44, 52, 68),
+                drawer_ok: Color32::from_rgb(110, 231, 183),
+                drawer_err: Color32::from_rgb(252, 165, 165),
+                drawer_info: Color32::from_rgb(147, 197, 253),
             }
         }
     }
@@ -132,7 +164,7 @@ pub fn install_macos_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-pub fn apply_theme(ctx: &egui::Context, p: &Palette) {
+pub fn apply_theme(ctx: &egui::Context, p: &Palette, mode: ThemeMode) {
     let mut visuals = if p.dark {
         Visuals::dark()
     } else {
@@ -142,10 +174,12 @@ pub fn apply_theme(ctx: &egui::Context, p: &Palette) {
     visuals.panel_fill = p.bg_canvas;
     visuals.faint_bg_color = p.bg_input;
     visuals.extreme_bg_color = p.bg_input;
-    visuals.override_text_color = Some(p.text_primary);
+    // Do NOT set global override_text_color: let each widget state use its own fg_stroke
+    // so pressed blue buttons stay crisp white and dark wells/disabled buttons work cleanly.
+    visuals.override_text_color = None;
     visuals.widgets.noninteractive.bg_fill = p.bg_card;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text_secondary);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text_primary);
     visuals.widgets.inactive.bg_fill = p.bg_elevated;
     visuals.widgets.inactive.weak_bg_fill = p.bg_elevated;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
@@ -161,12 +195,19 @@ pub fn apply_theme(ctx: &egui::Context, p: &Palette) {
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.border_strong);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text_primary);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(RADIUS_SM);
+    visuals.widgets.open.bg_fill = hover_fill;
+    visuals.widgets.open.weak_bg_fill = hover_fill;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0, p.accent);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0, p.text_primary);
+    visuals.widgets.open.corner_radius = CornerRadius::same(RADIUS_SM);
     visuals.widgets.active.bg_fill = p.accent_fill;
     visuals.widgets.active.weak_bg_fill = p.accent_fill;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, p.accent_fill_hover);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
     visuals.widgets.active.corner_radius = CornerRadius::same(RADIUS_SM);
     visuals.selection.bg_fill = p.accent_soft;
     visuals.selection.stroke = Stroke::new(1.0, p.accent);
+    visuals.text_cursor.stroke = Stroke::new(1.5, p.accent);
     visuals.window_corner_radius = CornerRadius::same(RADIUS_LG);
     visuals.window_stroke = Stroke::new(1.0, p.border_strong);
     visuals.popup_shadow = egui::epaint::Shadow {
@@ -188,41 +229,51 @@ pub fn apply_theme(ctx: &egui::Context, p: &Palette) {
     };
     ctx.set_theme(egui_theme);
     ctx.set_visuals_of(egui_theme, visuals);
-    ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if p.dark {
-        egui::SystemTheme::Dark
-    } else {
-        egui::SystemTheme::Light
-    }));
-
-    let mut style = (*ctx.global_style()).clone();
-    // Respect macOS Accessibility "Reduce Motion" setting.
-    if macos_reduce_motion_enabled() {
-        style.animation_time = 0.0;
+    // Only pin NSWindow appearance when explicitly chosen; System mode must remain free
+    // to track live macOS Light <-> Dark appearance changes without a feedback loop.
+    match mode {
+        ThemeMode::Dark => {
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark))
+        }
+        ThemeMode::Light => {
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Light))
+        }
+        ThemeMode::System => {}
     }
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(10.0, 5.0);
-    style.spacing.interact_size.y = 26.0;
-    style.text_styles.insert(
-        TextStyle::Body,
-        FontId::new(TEXT_BODY, FontFamily::Proportional),
-    );
-    style.text_styles.insert(
-        TextStyle::Button,
-        FontId::new(12.5, FontFamily::Proportional),
-    );
-    style.text_styles.insert(
-        TextStyle::Monospace,
-        FontId::new(TEXT_MONO, FontFamily::Monospace),
-    );
-    style.text_styles.insert(
-        TextStyle::Small,
-        FontId::new(TEXT_CAPTION, FontFamily::Proportional),
-    );
-    style.text_styles.insert(
-        TextStyle::Heading,
-        FontId::new(18.0, FontFamily::Proportional),
-    );
-    ctx.set_global_style(style);
+
+    let reduce_motion = macos_reduce_motion_enabled();
+    ctx.all_styles_mut(|style| {
+        if reduce_motion {
+            style.animation_time = 0.0;
+        }
+        style.interaction.tooltip_delay = 0.45;
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.interact_size.y = 26.0;
+        style.spacing.scroll = egui::style::ScrollStyle::floating();
+        style.spacing.scroll.bar_width = 7.0;
+        style.spacing.scroll.bar_inner_margin = 3.0;
+        style.text_styles.insert(
+            TextStyle::Body,
+            FontId::new(TEXT_BODY, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Button,
+            FontId::new(crate::design_system::TEXT_META, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Monospace,
+            FontId::new(TEXT_MONO, FontFamily::Monospace),
+        );
+        style.text_styles.insert(
+            TextStyle::Small,
+            FontId::new(TEXT_CAPTION, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Heading,
+            FontId::new(crate::design_system::TEXT_TITLE, FontFamily::Proportional),
+        );
+    });
 }
 
 /// Builds an ANSI-styled `LayoutJob` for log lines rendered on high-contrast dark log surfaces.
@@ -242,7 +293,11 @@ pub fn spans_to_layout_job(spans: &[StyledSpan], stream: LogStream, font_size: f
             .map(|c| Color32::from_rgb(c.r, c.g, c.b))
             .unwrap_or(default_fg);
         if span.dim {
-            fg = fg.linear_multiply(0.68);
+            fg = Color32::from_rgb(
+                (fg.r() as f32 * 0.72 + 22.0 * 0.28) as u8,
+                (fg.g() as f32 * 0.72 + 25.0 * 0.28) as u8,
+                (fg.b() as f32 * 0.72 + 32.0 * 0.28) as u8,
+            );
         }
         let bg = span
             .bg
@@ -267,14 +322,31 @@ pub fn spans_to_layout_job(spans: &[StyledSpan], stream: LogStream, font_size: f
 }
 
 pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     if bytes == 0 {
-        return "0 MB".into();
+        return "0 B".into();
     }
-    let mb = bytes as f64 / (1024.0 * 1024.0);
-    if mb >= 1024.0 {
-        format!("{:.1} GB", mb / 1024.0)
+    let b = bytes as f64;
+    if b < KB {
+        format!("{bytes} B")
+    } else if b < MB {
+        let kb = b / KB;
+        if kb >= 100.0 {
+            format!("{kb:.0} KB")
+        } else {
+            format!("{kb:.1} KB")
+        }
+    } else if b < GB {
+        let mb = b / MB;
+        if mb >= 10.0 || (mb - mb.round()).abs() < 0.05 {
+            format!("{mb:.0} MB")
+        } else {
+            format!("{mb:.1} MB")
+        }
     } else {
-        format!("{mb:.0} MB")
+        format!("{:.1} GB", b / GB)
     }
 }
 

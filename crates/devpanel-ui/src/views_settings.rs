@@ -1,8 +1,8 @@
 use crate::app::{ActivityTab, DevPanelApp, SettingsSection};
 use crate::design_system::{
     Icon, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_BODY, TEXT_CAPTION, TEXT_META, TEXT_MONO,
-    TEXT_SECTION, card, draw_icon, empty_state, form_row, nav_item, primary_button,
-    secondary_button, section_header, segmented_tabs, status_badge, subtle_panel,
+    card, draw_icon, empty_state, form_row, nav_item, primary_button, secondary_button,
+    section_header, segmented_tabs, status_badge, subtle_panel,
 };
 use crate::theme::Palette;
 use devpanel_core::doctor::CheckSeverity;
@@ -61,7 +61,7 @@ fn render_events_timeline(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
         );
         ui.add_space(SPACE_SM);
         for ev in &snap.audit_events {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 draw_icon(
                     ui,
                     if ev.ok { Icon::Check } else { Icon::Alert },
@@ -69,7 +69,7 @@ fn render_events_timeline(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                     if ev.ok { p.ok } else { p.err },
                 );
                 ui.label(
-                    RichText::new(ev.timestamp.format("%H:%M:%S").to_string())
+                    RichText::new(ev.timestamp.format("%Y-%m-%d %H:%M:%S").to_string())
                         .monospace()
                         .size(TEXT_CAPTION)
                         .color(p.text_muted),
@@ -81,10 +81,16 @@ fn render_events_timeline(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                         .size(TEXT_BODY)
                         .color(p.text_primary),
                 );
-                ui.label(
-                    RichText::new(&ev.detail)
-                        .size(TEXT_META)
-                        .color(p.text_secondary),
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(22.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&ev.detail)
+                            .size(TEXT_META)
+                            .color(p.text_secondary),
+                    )
+                    .wrap(),
                 );
             });
             ui.add_space(SPACE_XS);
@@ -99,47 +105,34 @@ fn render_health_doctor(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
     let doc = &snap.doctor;
 
     card(p).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Environment Health Doctor")
-                            .size(TEXT_SECTION)
-                            .strong(),
-                    );
-                    status_badge(
-                        ui,
-                        if doc.overall_ok {
-                            Icon::Check
-                        } else {
-                            Icon::Alert
-                        },
-                        if doc.overall_ok {
-                            "Healthy"
-                        } else {
-                            "Needs Attention"
-                        },
-                        if doc.overall_ok { p.ok } else { p.err },
-                    );
-                });
-                ui.label(
-                    RichText::new(format!(
-                        "{} passed · {} warning(s) · {} issue(s)",
-                        doc.ok_count, doc.warning_count, doc.error_count
-                    ))
-                    .size(TEXT_META)
-                    .color(p.text_muted),
+        crate::design_system::header_with_actions(
+            ui,
+            p,
+            "Environment Health Doctor",
+            Some(&format!(
+                "{} passed · {} warning(s) · {} issue(s)",
+                doc.ok_count, doc.warning_count, doc.error_count
+            )),
+            560.0,
+            |ui| {
+                status_badge(
+                    ui,
+                    if doc.overall_ok {
+                        Icon::Check
+                    } else {
+                        Icon::Alert
+                    },
+                    if doc.overall_ok {
+                        "Healthy"
+                    } else {
+                        "Needs Attention"
+                    },
+                    if doc.overall_ok { p.ok } else { p.err },
                 );
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if primary_button(ui, p, Some(Icon::Refresh), "Run Check").clicked() {
-                    app.set_busy("Running health checks…");
-                    let _ = app.engine.send(EngineCommand::RunDoctor);
-                }
                 let copy_lbl = if app.is_recently_copied("doctor_report") {
                     "Copied!"
                 } else {
-                    "Copy Redacted Report"
+                    "Copy Report"
                 };
                 if secondary_button(ui, p, Some(Icon::Copy), copy_lbl).clicked() {
                     app.copy_with_feedback(
@@ -149,8 +142,12 @@ fn render_health_doctor(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                         "Copied secret-redacted diagnostics report.",
                     );
                 }
-            });
-        });
+                if primary_button(ui, p, Some(Icon::Refresh), "Run Check").clicked() {
+                    app.set_busy("Running health checks…");
+                    let _ = app.engine.send(EngineCommand::RunDoctor);
+                }
+            },
+        );
     });
 
     ui.add_space(SPACE_MD);
@@ -162,7 +159,7 @@ fn render_health_doctor(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
             CheckSeverity::Error => (Icon::Alert, p.err),
         };
         card(p).show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 draw_icon(ui, icon, 15.0, color);
                 ui.label(RichText::new(&check.title).strong().size(TEXT_BODY));
                 status_badge(ui, Icon::Info, &check.category, p.info);
@@ -217,32 +214,14 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
         (SettingsSection::About, Icon::Heart, "About"),
     ];
 
-    ui.horizontal_top(|ui| {
-        // Left sub-navigation pane (macOS System Settings feel)
-        ui.allocate_ui_with_layout(
-            egui::vec2(204.0, ui.available_height()),
-            Layout::top_down(Align::LEFT),
-            |ui| {
-                for (sec, icon, label) in sections {
-                    if nav_item(ui, p, icon, label, app.settings_section == sec, None, None)
-                        .clicked()
-                    {
-                        app.settings_section = sec;
-                    }
-                }
-            },
-        );
+    let stacked = ui.available_width() < 700.0;
+    let render_pane = |ui: &mut Ui, app: &mut DevPanelApp| {
+        let mut cfg = snap.config.clone();
+        let mut changed = false;
 
-        ui.add_space(SPACE_MD);
-
-        // Right detail pane
-        ui.vertical(|ui| {
-            let mut cfg = snap.config.clone();
-            let mut changed = false;
-
-            match app.settings_section {
-                SettingsSection::General => {
-                    card(p).show(ui, |ui| {
+        match app.settings_section {
+            SettingsSection::General => {
+                card(p).show(ui, |ui| {
                         section_header(
                             ui,
                             p,
@@ -350,42 +329,42 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                             },
                         );
                     });
-                }
-                SettingsSection::Appearance => {
-                    card(p).show(ui, |ui| {
-                        section_header(
-                            ui,
-                            p,
-                            "Appearance",
-                            Some("Match your macOS appearance or choose a fixed theme."),
-                        );
-                        ui.add_space(SPACE_MD);
-                        form_row(
-                            ui,
-                            p,
-                            "Theme",
-                            "System follows macOS Light/Dark Mode automatically.",
-                            |ui| {
-                                let mut theme_val = cfg.general.theme;
-                                if segmented_tabs(
-                                    ui,
-                                    p,
-                                    &mut theme_val,
-                                    &[
-                                        (ThemeMode::System, Icon::Monitor, "System"),
-                                        (ThemeMode::Light, Icon::Sun, "Light"),
-                                        (ThemeMode::Dark, Icon::Moon, "Dark"),
-                                    ],
-                                ) {
-                                    cfg.general.theme = theme_val;
-                                    changed = true;
-                                }
-                            },
-                        );
-                    });
-                }
-                SettingsSection::Shortcuts => {
-                    card(p).show(ui, |ui| {
+            }
+            SettingsSection::Appearance => {
+                card(p).show(ui, |ui| {
+                    section_header(
+                        ui,
+                        p,
+                        "Appearance",
+                        Some("Match your macOS appearance or choose a fixed theme."),
+                    );
+                    ui.add_space(SPACE_MD);
+                    form_row(
+                        ui,
+                        p,
+                        "Theme",
+                        "System follows macOS Light/Dark Mode automatically.",
+                        |ui| {
+                            let mut theme_val = cfg.general.theme;
+                            if segmented_tabs(
+                                ui,
+                                p,
+                                &mut theme_val,
+                                &[
+                                    (ThemeMode::System, Icon::Monitor, "System"),
+                                    (ThemeMode::Light, Icon::Sun, "Light"),
+                                    (ThemeMode::Dark, Icon::Moon, "Dark"),
+                                ],
+                            ) {
+                                cfg.general.theme = theme_val;
+                                changed = true;
+                            }
+                        },
+                    );
+                });
+            }
+            SettingsSection::Shortcuts => {
+                card(p).show(ui, |ui| {
                         section_header(
                             ui,
                             p,
@@ -433,9 +412,9 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                             });
                         }
                     });
-                }
-                SettingsSection::Permissions => {
-                    card(p).show(ui, |ui| {
+            }
+            SettingsSection::Permissions => {
+                card(p).show(ui, |ui| {
                         section_header(
                             ui,
                             p,
@@ -486,9 +465,9 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                             ui.add_space(SPACE_XS);
                         }
                     });
-                }
-                SettingsSection::Environment => {
-                    card(p).show(ui, |ui| {
+            }
+            SettingsSection::Environment => {
+                card(p).show(ui, |ui| {
                         section_header(
                             ui,
                             p,
@@ -535,148 +514,147 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                             },
                         );
                     });
-                }
-                SettingsSection::Runtimes => {
-                    card(p).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            section_header(
-                                ui,
-                                p,
-                                &format!("Node.js Versions ({})", snap.runtimes.node.len()),
-                                Some("Discovered via nvm, fnm, Volta, mise, asdf, and Homebrew."),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if secondary_button(ui, p, Some(Icon::Refresh), "Rescan").clicked()
-                                {
-                                    app.set_busy("Scanning runtimes…");
-                                    let _ = app.engine.send(EngineCommand::RefreshRuntimesAndEnv);
-                                }
-                            });
+            }
+            SettingsSection::Runtimes => {
+                card(p).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        section_header(
+                            ui,
+                            p,
+                            &format!("Node.js Versions ({})", snap.runtimes.node.len()),
+                            Some("Discovered via nvm, fnm, Volta, mise, asdf, and Homebrew."),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if secondary_button(ui, p, Some(Icon::Refresh), "Rescan").clicked() {
+                                app.set_busy("Scanning runtimes…");
+                                let _ = app.engine.send(EngineCommand::RefreshRuntimesAndEnv);
+                            }
                         });
-                        ui.add_space(SPACE_SM);
-                        if snap.runtimes.node.is_empty() {
-                            ui.label(
-                                RichText::new("No Node.js installations found.")
-                                    .size(TEXT_META)
-                                    .color(p.text_muted),
-                            );
-                        } else {
-                            for inst in &snap.runtimes.node {
-                                ui.horizontal(|ui| {
-                                    status_badge(ui, Icon::Check, inst.manager.display_name(), p.ok);
-                                    ui.label(RichText::new(&inst.version).strong());
-                                    ui.label(
-                                        RichText::new(inst.executable.display().to_string())
-                                            .monospace()
-                                            .size(TEXT_CAPTION)
-                                            .color(p.text_muted),
-                                    );
-                                });
-                            }
+                    });
+                    ui.add_space(SPACE_SM);
+                    if snap.runtimes.node.is_empty() {
+                        ui.label(
+                            RichText::new("No Node.js installations found.")
+                                .size(TEXT_META)
+                                .color(p.text_muted),
+                        );
+                    } else {
+                        for inst in &snap.runtimes.node {
+                            ui.horizontal(|ui| {
+                                status_badge(ui, Icon::Check, inst.manager.display_name(), p.ok);
+                                ui.label(RichText::new(&inst.version).strong());
+                                ui.label(
+                                    RichText::new(inst.executable.display().to_string())
+                                        .monospace()
+                                        .size(TEXT_CAPTION)
+                                        .color(p.text_muted),
+                                );
+                            });
                         }
-                    });
-                    ui.add_space(SPACE_MD);
-                    card(p).show(ui, |ui| {
-                        section_header(
-                            ui,
-                            p,
-                            &format!("Java / JDK Versions ({})", snap.runtimes.java.len()),
-                            Some("Discovered via macOS JVMs, Homebrew, SDKMAN, mise, and asdf."),
+                    }
+                });
+                ui.add_space(SPACE_MD);
+                card(p).show(ui, |ui| {
+                    section_header(
+                        ui,
+                        p,
+                        &format!("Java / JDK Versions ({})", snap.runtimes.java.len()),
+                        Some("Discovered via macOS JVMs, Homebrew, SDKMAN, mise, and asdf."),
+                    );
+                    ui.add_space(SPACE_SM);
+                    if snap.runtimes.java.is_empty() {
+                        ui.label(
+                            RichText::new("No JDK installations found.")
+                                .size(TEXT_META)
+                                .color(p.text_muted),
                         );
-                        ui.add_space(SPACE_SM);
-                        if snap.runtimes.java.is_empty() {
-                            ui.label(
-                                RichText::new("No JDK installations found.")
-                                    .size(TEXT_META)
-                                    .color(p.text_muted),
-                            );
-                        } else {
-                            for inst in &snap.runtimes.java {
-                                ui.horizontal(|ui| {
-                                    status_badge(ui, Icon::Info, inst.manager.display_name(), p.info);
-                                    ui.label(RichText::new(&inst.version).strong());
-                                    ui.label(
-                                        RichText::new(inst.home_dir.display().to_string())
-                                            .monospace()
-                                            .size(TEXT_CAPTION)
-                                            .color(p.text_muted),
-                                    );
-                                });
-                            }
+                    } else {
+                        for inst in &snap.runtimes.java {
+                            ui.horizontal(|ui| {
+                                status_badge(ui, Icon::Info, inst.manager.display_name(), p.info);
+                                ui.label(RichText::new(&inst.version).strong());
+                                ui.label(
+                                    RichText::new(inst.home_dir.display().to_string())
+                                        .monospace()
+                                        .size(TEXT_CAPTION)
+                                        .color(p.text_muted),
+                                );
+                            });
                         }
-                    });
-                }
-                SettingsSection::Notifications => {
-                    card(p).show(ui, |ui| {
-                        section_header(
-                            ui,
-                            p,
-                            "Notifications",
-                            Some("Choose which in-app alerts DevPanel surfaces."),
-                        );
-                        ui.add_space(SPACE_MD);
-                        form_row(
-                            ui,
-                            p,
-                            "Error & crash alerts",
-                            "Show a toast banner when a service crashes or fails to launch.",
-                            |ui| {
-                                ui.checkbox(&mut app.notify_on_crash, "");
-                            },
-                        );
-                        ui.separator();
-                        form_row(
-                            ui,
-                            p,
-                            "Command approval reminders",
-                            "Highlight unapproved repository commands in Overview and Services.",
-                            |ui| {
-                                ui.checkbox(&mut app.notify_on_approval, "");
-                            },
-                        );
-                        ui.separator();
-                        form_row(
-                            ui,
-                            p,
-                            "Port conflict warnings",
-                            "Flag occupied ports before launching services.",
-                            |ui| {
-                                ui.checkbox(&mut app.notify_on_port_conflict, "");
-                            },
-                        );
-                    });
-                }
-                SettingsSection::SecurityPrivacy => {
-                    card(p).show(ui, |ui| {
-                        section_header(
-                            ui,
-                            p,
-                            "Security & Privacy",
-                            Some("DevPanel is local-first with zero telemetry and safe defaults."),
-                        );
-                        ui.add_space(SPACE_MD);
-                        form_row(
-                            ui,
-                            p,
-                            "Allow LAN QR exposure",
-                            "Still requires explicit confirmation each time you expose a service.",
-                            |ui| {
-                                changed |= ui.checkbox(&mut cfg.lan.enabled, "").changed();
-                            },
-                        );
-                        ui.separator();
-                        form_row(
-                            ui,
-                            p,
-                            "Shell history discovery consent",
-                            "Opt-in only. Processed strictly in memory and never saved to disk.",
-                            |ui| {
-                                changed |= ui.checkbox(&mut cfg.history.opted_in, "").changed();
-                            },
-                        );
-                    });
+                    }
+                });
+            }
+            SettingsSection::Notifications => {
+                card(p).show(ui, |ui| {
+                    section_header(
+                        ui,
+                        p,
+                        "Notifications",
+                        Some("Choose which in-app alerts DevPanel surfaces."),
+                    );
                     ui.add_space(SPACE_MD);
-                    card(p).show(ui, |ui| {
+                    form_row(
+                        ui,
+                        p,
+                        "Error & crash alerts",
+                        "Show a toast banner when a service crashes or fails to launch.",
+                        |ui| {
+                            ui.checkbox(&mut app.notify_on_crash, "");
+                        },
+                    );
+                    ui.separator();
+                    form_row(
+                        ui,
+                        p,
+                        "Command approval reminders",
+                        "Highlight unapproved repository commands in Overview and Services.",
+                        |ui| {
+                            ui.checkbox(&mut app.notify_on_approval, "");
+                        },
+                    );
+                    ui.separator();
+                    form_row(
+                        ui,
+                        p,
+                        "Port conflict warnings",
+                        "Flag occupied ports before launching services.",
+                        |ui| {
+                            ui.checkbox(&mut app.notify_on_port_conflict, "");
+                        },
+                    );
+                });
+            }
+            SettingsSection::SecurityPrivacy => {
+                card(p).show(ui, |ui| {
+                    section_header(
+                        ui,
+                        p,
+                        "Security & Privacy",
+                        Some("DevPanel is local-first with zero telemetry and safe defaults."),
+                    );
+                    ui.add_space(SPACE_MD);
+                    form_row(
+                        ui,
+                        p,
+                        "Allow LAN QR exposure",
+                        "Still requires explicit confirmation each time you expose a service.",
+                        |ui| {
+                            changed |= ui.checkbox(&mut cfg.lan.enabled, "").changed();
+                        },
+                    );
+                    ui.separator();
+                    form_row(
+                        ui,
+                        p,
+                        "Shell history discovery consent",
+                        "Opt-in only. Processed strictly in memory and never saved to disk.",
+                        |ui| {
+                            changed |= ui.checkbox(&mut cfg.history.opted_in, "").changed();
+                        },
+                    );
+                });
+                ui.add_space(SPACE_MD);
+                card(p).show(ui, |ui| {
                         section_header(
                             ui,
                             p,
@@ -741,33 +719,32 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                             }
                         });
                     });
-                    ui.add_space(SPACE_MD);
-                    card(p).show(ui, |ui| {
-                        section_header(ui, p, "Active Protection Modules", None);
-                        ui.add_space(SPACE_SM);
-                        for m in &snap.modules {
-                            ui.horizontal(|ui| {
-                                status_badge(ui, Icon::Shield, &format!("Phase {}", m.phase), p.accent);
-                                ui.label(RichText::new(&m.name).strong().size(TEXT_BODY));
-                                ui.label(
-                                    RichText::new(&m.description)
-                                        .size(TEXT_META)
-                                        .color(p.text_muted),
-                                );
-                            });
-                        }
-                    });
-                }
-                SettingsSection::McpIntegration => {
-                    card(p).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            section_header(
-                                ui,
-                                p,
-                                "MCP Integration (AI Coding Agents)",
-                                Some("Strictly 7 scoped tools over a 0600 local socket — zero arbitrary shell access."),
+                ui.add_space(SPACE_MD);
+                card(p).show(ui, |ui| {
+                    section_header(ui, p, "Active Protection Modules", None);
+                    ui.add_space(SPACE_SM);
+                    for m in &snap.modules {
+                        ui.horizontal_wrapped(|ui| {
+                            status_badge(ui, Icon::Shield, &format!("Phase {}", m.phase), p.accent);
+                            ui.label(RichText::new(&m.name).strong().size(TEXT_BODY));
+                            ui.label(
+                                RichText::new(&m.description)
+                                    .size(TEXT_META)
+                                    .color(p.text_muted),
                             );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        });
+                    }
+                });
+            }
+            SettingsSection::McpIntegration => {
+                card(p).show(ui, |ui| {
+                        crate::design_system::header_with_actions(
+                            ui,
+                            p,
+                            "MCP Integration (AI Coding Agents)",
+                            Some("Strictly 7 scoped tools over a 0600 local socket — zero arbitrary shell access."),
+                            520.0,
+                            |ui| {
                                 status_badge(
                                     ui,
                                     if snap.uds_listening {
@@ -782,10 +759,10 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                                     },
                                     if snap.uds_listening { p.ok } else { p.err },
                                 );
-                            });
-                        });
+                            },
+                        );
                         ui.add_space(SPACE_SM);
-                        subtle_panel(p).show(ui, |ui| {
+                        crate::design_system::inset_panel(p).show(ui, |ui| {
                             ui.label(
                                 RichText::new("1. Copy this snippet into your MCP client (e.g. Claude Desktop or Cursor):\n2. Restart your client to discover DevPanel's 7 tools.")
                                     .size(TEXT_META)
@@ -799,7 +776,11 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
     }
   }
 }"#;
-                            ui.label(RichText::new(snippet).monospace().size(TEXT_MONO));
+                            egui::ScrollArea::horizontal()
+                                .id_salt("mcp_json_scroll")
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(snippet).monospace().size(TEXT_MONO));
+                                });
                             ui.add_space(SPACE_XS);
                             let c_lbl = if app.is_recently_copied("mcp_json") {
                                 "Copied!"
@@ -816,16 +797,21 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                             }
                         });
                         ui.add_space(SPACE_SM);
-                        ui.label(
-                            RichText::new(format!("Socket path: {}", snap.paths.socket_path.display()))
-                                .monospace()
-                                .size(TEXT_CAPTION)
-                                .color(p.text_muted),
-                        );
+                        let sock = format!("Socket path: {}", snap.paths.socket_path.display());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&sock)
+                                    .monospace()
+                                    .size(TEXT_CAPTION)
+                                    .color(p.text_muted),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(sock);
                     });
 
-                    ui.add_space(SPACE_MD);
-                    card(p).show(ui, |ui| {
+                ui.add_space(SPACE_MD);
+                card(p).show(ui, |ui| {
                         section_header(
                             ui,
                             p,
@@ -844,13 +830,17 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                         );
                         ui.separator();
                         ui.add_space(SPACE_XS);
-                        ui.horizontal(|ui| {
-                            let shown = if app.reveal_mcp_token {
-                                snap.mcp_token.clone()
-                            } else {
-                                "•".repeat(24)
-                            };
-                            ui.label(RichText::new(shown).monospace().size(TEXT_MONO));
+                        let shown = if app.reveal_mcp_token {
+                            snap.mcp_token.clone()
+                        } else {
+                            "•".repeat(24)
+                        };
+                        egui::ScrollArea::horizontal()
+                            .id_salt("mcp_tok_scroll")
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(shown).monospace().size(TEXT_MONO));
+                            });
+                        ui.horizontal_wrapped(|ui| {
                             if secondary_button(
                                 ui,
                                 p,
@@ -861,7 +851,12 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                             {
                                 app.reveal_mcp_token = !app.reveal_mcp_token;
                             }
-                            if secondary_button(ui, p, Some(Icon::Copy), "Copy").clicked() {
+                            let tok_lbl = if app.is_recently_copied("mcp_tok") {
+                                "Copied!"
+                            } else {
+                                "Copy"
+                            };
+                            if secondary_button(ui, p, Some(Icon::Copy), tok_lbl).clicked() {
                                 app.copy_with_feedback(
                                     ui.ctx(),
                                     "mcp_tok",
@@ -874,7 +869,7 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                                 let _ = app.engine.send(EngineCommand::RotateMcpToken);
                             }
                         });
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new("HTTP Port:").size(TEXT_META));
                             ui.add(
                                 egui::TextEdit::singleline(&mut app.http_port_draft)
@@ -885,6 +880,7 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                                     Ok(port) if port > 0 => {
                                         cfg.mcp.http_port = port;
                                         changed = true;
+                                        app.push_toast(format!("Saved HTTP port {port}."), false);
                                     }
                                     _ => {
                                         app.push_toast(
@@ -896,20 +892,19 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                             }
                         });
                     });
-                }
-                SettingsSection::Updates => {
-                    card(p).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            section_header(
-                                ui,
-                                p,
-                                "Software Updates (GitHub Releases)",
-                                Some("Verified over HTTPS + strict Ed25519 signature + SHA-256 checksum. User data stays intact across upgrades."),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            }
+            SettingsSection::Updates => {
+                card(p).show(ui, |ui| {
+                        crate::design_system::header_with_actions(
+                            ui,
+                            p,
+                            "Software Updates (GitHub Releases)",
+                            Some("Verified over HTTPS + strict Ed25519 signature + SHA-256 checksum. User data stays intact across upgrades."),
+                            520.0,
+                            |ui| {
                                 status_badge(ui, Icon::Shield, &cfg.general.update_channel, p.info);
-                            });
-                        });
+                            },
+                        );
                         ui.add_space(SPACE_SM);
                         form_row(
                             ui,
@@ -1078,114 +1073,123 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                             }
                         });
                     });
-                }
-                SettingsSection::Advanced => {
-                    card(p).show(ui, |ui| {
-                        section_header(
-                            ui,
-                            p,
-                            "Crash Recovery Defaults",
-                            Some("Automatic restart behavior when managed processes exit unexpectedly."),
-                        );
-                        ui.add_space(SPACE_SM);
-                        let mut pol = cfg.crash_recovery.policy;
-                        if segmented_tabs(
-                            ui,
-                            p,
-                            &mut pol,
-                            &[
-                                (RestartPolicy::Disabled, Icon::Stop, "Off"),
-                                (RestartPolicy::OnFailure, Icon::Alert, "On Failure"),
-                                (RestartPolicy::Always, Icon::Restart, "Always"),
-                            ],
-                        ) {
-                            cfg.crash_recovery.policy = pol;
-                            changed = true;
-                        }
-                        ui.add_space(SPACE_SM);
-                        ui.horizontal(|ui| {
-                            ui.label("Max retries:");
-                            changed |= ui
-                                .add(egui::DragValue::new(&mut cfg.crash_recovery.max_retries).range(1..=20))
-                                .changed();
-                            ui.label("Initial delay (ms):");
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(&mut cfg.crash_recovery.initial_delay_ms)
-                                        .range(250..=15_000),
-                                )
-                                .changed();
-                        });
+            }
+            SettingsSection::Advanced => {
+                card(p).show(ui, |ui| {
+                    section_header(
+                        ui,
+                        p,
+                        "Crash Recovery Defaults",
+                        Some(
+                            "Automatic restart behavior when managed processes exit unexpectedly.",
+                        ),
+                    );
+                    ui.add_space(SPACE_SM);
+                    let mut pol = cfg.crash_recovery.policy;
+                    if segmented_tabs(
+                        ui,
+                        p,
+                        &mut pol,
+                        &[
+                            (RestartPolicy::Disabled, Icon::Stop, "Off"),
+                            (RestartPolicy::OnFailure, Icon::Alert, "On Failure"),
+                            (RestartPolicy::Always, Icon::Restart, "Always"),
+                        ],
+                    ) {
+                        cfg.crash_recovery.policy = pol;
+                        changed = true;
+                    }
+                    ui.add_space(SPACE_SM);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Max retries:");
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut cfg.crash_recovery.max_retries)
+                                    .range(1..=20),
+                            )
+                            .changed();
+                        ui.label("Initial delay (ms):");
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut cfg.crash_recovery.initial_delay_ms)
+                                    .range(250..=15_000),
+                            )
+                            .changed();
                     });
+                });
 
-                    ui.add_space(SPACE_MD);
-                    card(p).show(ui, |ui| {
-                        section_header(
-                            ui,
-                            p,
-                            "Configuration Files & Backups (schema_version = 1)",
-                            Some("Atomic writes with automatic timestamped backups."),
-                        );
+                ui.add_space(SPACE_MD);
+                card(p).show(ui, |ui| {
+                    section_header(
+                        ui,
+                        p,
+                        "Configuration Files & Backups (schema_version = 1)",
+                        Some("Atomic writes with automatic timestamped backups."),
+                    );
+                    ui.add_space(SPACE_SM);
+                    let cfg_path = format!("Config: {}", snap.paths.config_dir.display());
+                    ui.add(
+                        egui::Label::new(RichText::new(&cfg_path).monospace().size(TEXT_CAPTION))
+                            .truncate(),
+                    )
+                    .on_hover_text(cfg_path);
+                    let data_path = format!("Data:   {}", snap.paths.data_dir.display());
+                    ui.add(
+                        egui::Label::new(RichText::new(&data_path).monospace().size(TEXT_CAPTION))
+                            .truncate(),
+                    )
+                    .on_hover_text(data_path);
+                    ui.add_space(SPACE_SM);
+                    ui.horizontal_wrapped(|ui| {
+                        if secondary_button(ui, p, Some(Icon::Folder), "Open Config Folder")
+                            .clicked()
+                            && let Err(e) = devpanel_core::macos_native::open_with_default(
+                                &snap.paths.config_dir,
+                            )
+                        {
+                            app.push_toast(e.to_string(), true);
+                        }
+                        if secondary_button(ui, p, Some(Icon::Refresh), "Reload TOML").clicked() {
+                            let _ = app.engine.send(EngineCommand::ReloadConfig);
+                        }
+                    });
+                    if !snap.backups.is_empty() {
                         ui.add_space(SPACE_SM);
                         ui.label(
-                            RichText::new(format!("Config: {}", snap.paths.config_dir.display()))
-                                .monospace()
-                                .size(TEXT_CAPTION),
+                            RichText::new("Recent Backups")
+                                .size(TEXT_META)
+                                .strong()
+                                .color(p.text_secondary),
                         );
-                        ui.label(
-                            RichText::new(format!("Data:   {}", snap.paths.data_dir.display()))
-                                .monospace()
-                                .size(TEXT_CAPTION),
-                        );
-                        ui.add_space(SPACE_SM);
-                        ui.horizontal(|ui| {
-                            if secondary_button(ui, p, Some(Icon::Folder), "Open Config Folder")
-                                .clicked()
-                                && let Err(e) = devpanel_core::macos_native::open_with_default(
-                                    &snap.paths.config_dir,
-                                )
-                            {
-                                app.push_toast(e.to_string(), true);
-                            }
-                            if secondary_button(ui, p, Some(Icon::Refresh), "Reload TOML").clicked()
-                            {
-                                let _ = app.engine.send(EngineCommand::ReloadConfig);
-                            }
-                        });
-                        if !snap.backups.is_empty() {
-                            ui.add_space(SPACE_SM);
-                            ui.label(
-                                RichText::new("Recent Backups")
-                                    .size(TEXT_META)
-                                    .strong()
-                                    .color(p.text_secondary),
-                            );
-                            for bak in snap.backups.iter().take(6) {
-                                let label = bak
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("backup.toml");
-                                ui.horizontal(|ui| {
-                                    ui.label(
+                        for bak in snap.backups.iter().take(6) {
+                            let label = bak
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("backup.toml");
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(
+                                    egui::Label::new(
                                         RichText::new(label)
                                             .monospace()
                                             .size(TEXT_CAPTION)
                                             .color(p.text_muted),
-                                    );
-                                    if secondary_button(ui, p, Some(Icon::Restart), "Restore")
-                                        .clicked()
-                                    {
-                                        let _ = app.engine.send(EngineCommand::RestoreBackup {
-                                            backup_path: bak.clone(),
-                                        });
-                                    }
-                                });
-                            }
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(bak.to_string_lossy().as_ref());
+                                if secondary_button(ui, p, Some(Icon::Restart), "Restore").clicked()
+                                {
+                                    let _ = app.engine.send(EngineCommand::RestoreBackup {
+                                        backup_path: bak.clone(),
+                                    });
+                                }
+                            });
                         }
-                    });
-                }
-                SettingsSection::About => {
-                    card(p).show(ui, |ui| {
+                    }
+                });
+            }
+            SettingsSection::About => {
+                card(p).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let (ir, _) =
                                 ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
@@ -1361,14 +1365,75 @@ pub fn render_settings(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                             );
                         });
                     });
-                }
             }
+        }
 
-            if changed {
-                let _ = app
-                    .engine
-                    .send(EngineCommand::UpdateAppConfig { config: cfg });
-            }
+        if changed {
+            let _ = app
+                .engine
+                .send(EngineCommand::UpdateAppConfig { config: cfg });
+        }
+    };
+
+    if stacked {
+        egui::ScrollArea::horizontal()
+            .id_salt("settings_sec_hscroll")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (sec, _icon, label) in sections {
+                        if crate::design_system::filter_chip(
+                            ui,
+                            p,
+                            app.settings_section == sec,
+                            label,
+                        )
+                        .clicked()
+                        {
+                            app.settings_section = sec;
+                        }
+                    }
+                });
+            });
+        ui.add_space(SPACE_SM);
+        render_pane(ui, app);
+    } else {
+        ui.horizontal_top(|ui| {
+            // Left sub-navigation pane (scrollable so all 12 sections fit on compact heights)
+            ui.allocate_ui_with_layout(
+                egui::vec2(204.0, ui.available_height().max(240.0)),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("settings_nav_scroll")
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (sec, icon, label) in sections {
+                                if nav_item(
+                                    ui,
+                                    p,
+                                    icon,
+                                    label,
+                                    app.settings_section == sec,
+                                    None,
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    app.settings_section = sec;
+                                }
+                            }
+                        });
+                },
+            );
+
+            ui.add_space(SPACE_MD);
+
+            let right_w = ui.available_width().min(960.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(right_w, 0.0),
+                Layout::top_down(Align::Min),
+                |ui| render_pane(ui, app),
+            );
         });
-    });
+    }
 }

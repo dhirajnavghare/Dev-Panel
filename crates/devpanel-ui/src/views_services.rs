@@ -3,9 +3,9 @@ use crate::app::{
 };
 use crate::design_system::{
     Icon, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_BODY, TEXT_CAPTION, TEXT_META, TEXT_MONO,
-    TEXT_SECTION, card, danger_button, draw_icon, empty_state, icon_button, primary_button,
-    search_field, secondary_button, section_header, segmented_tabs, status_badge, subtle_panel,
-    sys_badge_info,
+    TEXT_SECTION, card, danger_button, draw_icon, empty_state, filter_chip, header_with_actions,
+    icon_button, primary_button, search_field, secondary_button, segmented_tabs, status_badge,
+    sys_badge_info, tinted_banner,
 };
 use crate::theme::{Palette, spans_to_layout_job};
 use crate::views_overview::render_service_row;
@@ -102,6 +102,7 @@ fn render_all_project_services(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) 
 
     let needle = app.service_search.to_lowercase();
     let mut shown = 0usize;
+    let mut last_proj_id: Option<&str> = None;
     for (proj, svc) in all_pairs {
         let st = snap
             .statuses
@@ -133,14 +134,24 @@ fn render_all_project_services(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) 
             continue;
         }
         shown += 1;
-        ui.label(
-            RichText::new(&proj.name)
-                .size(TEXT_CAPTION)
-                .strong()
-                .color(p.text_muted),
-        );
+        if last_proj_id != Some(proj.id.as_str()) {
+            if last_proj_id.is_some() {
+                ui.add_space(SPACE_SM);
+            }
+            ui.horizontal(|ui| {
+                draw_icon(ui, Icon::Folder, 12.5, p.text_muted);
+                ui.label(
+                    RichText::new(&proj.name)
+                        .size(TEXT_META)
+                        .strong()
+                        .color(p.text_muted),
+                );
+            });
+            ui.add_space(2.0);
+            last_proj_id = Some(proj.id.as_str());
+        }
         render_service_row(app, ui, p, proj, svc, &st, &snap);
-        ui.add_space(SPACE_SM);
+        ui.add_space(SPACE_XS + 2.0);
     }
 
     if shown == 0 {
@@ -168,52 +179,41 @@ fn render_system_and_docker(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
 
     // Docker card
     card(p).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Docker & Containers")
-                            .size(TEXT_SECTION)
-                            .strong(),
-                    );
-                    status_badge(
-                        ui,
-                        if snap.docker.any_daemon_ready {
-                            Icon::Dot
-                        } else {
-                            Icon::Alert
-                        },
-                        if snap.docker.any_daemon_ready {
-                            "Ready"
-                        } else {
-                            "Unavailable"
-                        },
-                        if snap.docker.any_daemon_ready {
-                            p.ok
-                        } else {
-                            p.warn
-                        },
-                    );
-                });
-                if let Some(ref ctx_name) = snap.docker.active_context {
-                    ui.label(
-                        RichText::new(format!("Active Docker context: {ctx_name}"))
-                            .size(TEXT_META)
-                            .color(p.text_muted),
-                    );
-                }
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        header_with_actions(
+            ui,
+            p,
+            "Docker & Containers",
+            snap.docker.active_context.as_deref(),
+            420.0,
+            |ui| {
+                status_badge(
+                    ui,
+                    if snap.docker.any_daemon_ready {
+                        Icon::Dot
+                    } else {
+                        Icon::Alert
+                    },
+                    if snap.docker.any_daemon_ready {
+                        "Ready"
+                    } else {
+                        "Unavailable"
+                    },
+                    if snap.docker.any_daemon_ready {
+                        p.ok
+                    } else {
+                        p.warn
+                    },
+                );
                 if secondary_button(ui, p, Some(Icon::Refresh), "Re-check").clicked() {
                     let _ = app.engine.send(EngineCommand::RefreshDocker);
                 }
-            });
-        });
+            },
+        );
 
         if let Some(ref warn) = snap.docker.summary_warning {
             ui.add_space(SPACE_SM);
-            subtle_panel(p).show(ui, |ui| {
-                ui.horizontal(|ui| {
+            tinted_banner(p.warn).show(ui, |ui| {
+                ui.horizontal_top(|ui| {
                     draw_icon(ui, Icon::Info, 14.0, p.warn);
                     ui.label(RichText::new(warn).size(TEXT_META).color(p.text_secondary));
                 });
@@ -223,7 +223,7 @@ fn render_system_and_docker(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
         if !snap.docker.runtimes.is_empty() {
             ui.add_space(SPACE_SM);
             for rt in &snap.docker.runtimes {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     draw_icon(
                         ui,
                         if rt.daemon_responding {
@@ -242,12 +242,17 @@ fn render_system_and_docker(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                     if rt.is_active_context {
                         status_badge(ui, Icon::Check, "Active", p.info);
                     }
-                    ui.label(
-                        RichText::new(rt.socket_path.to_string_lossy().as_ref())
-                            .monospace()
-                            .size(TEXT_CAPTION)
-                            .color(p.text_muted),
-                    );
+                    let sock = rt.socket_path.to_string_lossy();
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(sock.as_ref())
+                                .monospace()
+                                .size(TEXT_CAPTION)
+                                .color(p.text_muted),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(sock.as_ref());
                 });
             }
         }
@@ -255,14 +260,16 @@ fn render_system_and_docker(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
 
     ui.add_space(SPACE_LG);
 
-    ui.horizontal(|ui| {
-        section_header(
-            ui,
-            p,
-            "Databases & Background Agents",
-            Some("Homebrew services and macOS LaunchAgents (user domain, zero sudo)."),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    header_with_actions(
+        ui,
+        p,
+        "Databases & Background Agents",
+        Some("Homebrew services and macOS LaunchAgents (user domain, zero sudo)."),
+        520.0,
+        |ui| {
+            if icon_button(ui, p, Icon::Refresh, "Refresh system services", None).clicked() {
+                let _ = app.engine.send(EngineCommand::RefreshSystemServices);
+            }
             if primary_button(ui, p, Some(Icon::Plus), "Add Service").clicked() {
                 app.sys_service_editor = Some(SystemServiceEditorState {
                     name: String::new(),
@@ -275,80 +282,97 @@ fn render_system_and_docker(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                     probe_url: String::new(),
                 });
             }
-            if icon_button(ui, p, Icon::Refresh, "Refresh system services", None).clicked() {
-                let _ = app.engine.send(EngineCommand::RefreshSystemServices);
-            }
-        });
-    });
+        },
+    );
 
     ui.add_space(SPACE_XS);
     for svc in &snap.system_services {
         let (icon, label, color) = sys_badge_info(&svc.state, p);
+        let is_running = svc.state == devpanel_core::system::SystemServiceState::Running;
         card(p).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&svc.def.name).strong().size(TEXT_SECTION));
-                        status_badge(ui, icon, label, color);
-                        if let Some(port) = svc.def.port {
-                            status_badge(ui, Icon::Ports, &format!(":{port}"), p.info);
-                        }
-                        if let Some(healthy) = svc.probe_healthy {
-                            status_badge(
-                                ui,
-                                if healthy { Icon::Check } else { Icon::Alert },
-                                if healthy { "Reachable" } else { "Unreachable" },
-                                if healthy { p.ok } else { p.err },
-                            );
-                        }
-                    });
-                    ui.label(
+            let render_info = |ui: &mut Ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&svc.def.name).strong().size(TEXT_SECTION));
+                    status_badge(ui, icon, label, color);
+                    if let Some(port) = svc.def.port {
+                        status_badge(ui, Icon::Ports, &format!(":{port}"), p.info);
+                    }
+                    if let Some(healthy) = svc.probe_healthy {
+                        status_badge(
+                            ui,
+                            if healthy { Icon::Check } else { Icon::Alert },
+                            if healthy { "Reachable" } else { "Unreachable" },
+                            if healthy { p.ok } else { p.err },
+                        );
+                    }
+                });
+                ui.add(
+                    egui::Label::new(
                         RichText::new(&svc.detail)
                             .size(TEXT_META)
                             .color(p.text_muted),
-                    );
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if !svc.is_builtin
-                        && icon_button(ui, p, Icon::Trash, "Remove user service", Some(p.err))
-                            .clicked()
-                    {
-                        let _ = app.engine.send(EngineCommand::RemoveUserSystemService {
-                            id: svc.def.id.clone(),
-                        });
-                    }
-                    if let Some(ref url) = svc.def.url
-                        && icon_button(
-                            ui,
-                            p,
-                            Icon::ExternalLink,
-                            &format!("Open {url}"),
-                            Some(p.info),
-                        )
-                        .clicked()
-                        && let Err(e) = devpanel_core::macos_native::open_url(url)
-                    {
-                        app.push_toast(e.to_string(), true);
-                    }
-                    if svc.def.kind != SystemServiceKind::ExternalProbe {
-                        if icon_button(ui, p, Icon::Restart, "Restart service", None).clicked() {
-                            let _ = app.engine.send(EngineCommand::RestartSystemService {
-                                id: svc.def.id.clone(),
-                            });
-                        }
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&svc.detail);
+            };
+            let render_btns = |ui: &mut Ui, app: &mut DevPanelApp| {
+                if svc.def.kind != SystemServiceKind::ExternalProbe {
+                    if is_running {
                         if danger_button(ui, p, Some(Icon::Stop), "Stop").clicked() {
                             let _ = app.engine.send(EngineCommand::StopSystemService {
                                 id: svc.def.id.clone(),
                             });
                         }
-                        if primary_button(ui, p, Some(Icon::Play), "Start").clicked() {
-                            let _ = app.engine.send(EngineCommand::StartSystemService {
+                        if icon_button(ui, p, Icon::Restart, "Restart service", None).clicked() {
+                            let _ = app.engine.send(EngineCommand::RestartSystemService {
                                 id: svc.def.id.clone(),
                             });
                         }
+                    } else if primary_button(ui, p, Some(Icon::Play), "Start").clicked() {
+                        let _ = app.engine.send(EngineCommand::StartSystemService {
+                            id: svc.def.id.clone(),
+                        });
                     }
+                }
+                if let Some(ref url) = svc.def.url
+                    && icon_button(
+                        ui,
+                        p,
+                        Icon::ExternalLink,
+                        &format!("Open {url}"),
+                        Some(p.info),
+                    )
+                    .clicked()
+                    && let Err(e) = devpanel_core::macos_native::open_url(url)
+                {
+                    app.push_toast(e.to_string(), true);
+                }
+                if !svc.is_builtin
+                    && icon_button(ui, p, Icon::Trash, "Remove user service", Some(p.err)).clicked()
+                {
+                    let _ = app.engine.send(EngineCommand::RemoveUserSystemService {
+                        id: svc.def.id.clone(),
+                    });
+                }
+            };
+            if ui.available_width() >= 680.0 {
+                ui.horizontal(|ui| {
+                    let max_left = (ui.available_width() - 250.0).max(200.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(max_left, 0.0),
+                        Layout::top_down(Align::Min),
+                        render_info,
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.horizontal_wrapped(|ui| render_btns(ui, app));
+                    });
                 });
-            });
+            } else {
+                render_info(ui);
+                ui.add_space(SPACE_XS);
+                ui.horizontal_wrapped(|ui| render_btns(ui, app));
+            }
         });
         ui.add_space(SPACE_SM);
     }
@@ -363,72 +387,64 @@ fn render_live_logs(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
         ui.horizontal_wrapped(|ui| {
             search_field(ui, p, &mut app.log_search, "Search logs…", 220.0);
             ui.checkbox(&mut app.log_regex, "Regex");
-            ui.separator();
             for (lbl, val) in [
                 ("All", None),
                 ("Stdout", Some(LogStream::Stdout)),
                 ("Stderr", Some(LogStream::Stderr)),
                 ("System", Some(LogStream::System)),
             ] {
-                if ui
-                    .selectable_label(app.log_stream_filter == val, lbl)
-                    .clicked()
-                {
+                if filter_chip(ui, p, app.log_stream_filter == val, lbl).clicked() {
                     app.log_stream_filter = val;
                     app.fetch_merged_logs_now();
                 }
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if danger_button(ui, p, Some(Icon::Trash), "Clear").clicked() {
-                    if app.log_selected_services.is_empty() {
-                        let _ = app
-                            .engine
-                            .send(EngineCommand::ClearLogs { service_id: None });
-                    } else {
-                        for sid in app.log_selected_services.clone() {
-                            let _ = app.engine.send(EngineCommand::ClearLogs {
-                                service_id: Some(sid),
-                            });
-                        }
-                    }
-                    app.merged_logs.clear();
+        });
+        ui.add_space(SPACE_XS);
+        ui.horizontal_wrapped(|ui| {
+            let pause_icon = if app.log_auto_scroll {
+                Icon::Pause
+            } else {
+                Icon::Play
+            };
+            let pause_lbl = if app.log_auto_scroll {
+                "Pause Scroll"
+            } else {
+                "Follow Logs"
+            };
+            if secondary_button(ui, p, Some(pause_icon), pause_lbl).clicked() {
+                app.log_auto_scroll = !app.log_auto_scroll;
+                if app.log_auto_scroll {
+                    app.fetch_merged_logs_now();
                 }
-                let copy_lbl = if app.is_recently_copied("merged_logs") {
-                    "Copied!"
+            }
+            let copy_lbl = if app.is_recently_copied("merged_logs") {
+                "Copied!"
+            } else {
+                "Copy"
+            };
+            if secondary_button(ui, p, Some(Icon::Copy), copy_lbl).clicked() {
+                let txt: String = app
+                    .merged_logs
+                    .iter()
+                    .map(|e| format!("[{}] {}", e.service_name, e.plain))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                app.copy_with_feedback(ui.ctx(), "merged_logs", txt, "Copied logs to clipboard.");
+            }
+            if danger_button(ui, p, Some(Icon::Trash), "Clear").clicked() {
+                if app.log_selected_services.is_empty() {
+                    let _ = app
+                        .engine
+                        .send(EngineCommand::ClearLogs { service_id: None });
                 } else {
-                    "Copy"
-                };
-                if secondary_button(ui, p, Some(Icon::Copy), copy_lbl).clicked() {
-                    let txt: String = app
-                        .merged_logs
-                        .iter()
-                        .map(|e| format!("[{}] {}", e.service_name, e.plain))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    app.copy_with_feedback(
-                        ui.ctx(),
-                        "merged_logs",
-                        txt,
-                        "Copied logs to clipboard.",
-                    );
-                }
-                let pause_icon = if app.log_auto_scroll {
-                    Icon::Pause
-                } else {
-                    Icon::Play
-                };
-                let pause_lbl = if app.log_auto_scroll {
-                    "Pause Scroll"
-                } else {
-                    "Follow Logs"
-                };
-                if secondary_button(ui, p, Some(pause_icon), pause_lbl).clicked() {
-                    app.log_auto_scroll = !app.log_auto_scroll;
-                    if app.log_auto_scroll {
-                        app.fetch_merged_logs_now();
+                    for sid in app.log_selected_services.clone() {
+                        let _ = app.engine.send(EngineCommand::ClearLogs {
+                            service_id: Some(sid),
+                        });
                     }
                 }
-            });
+                app.merged_logs.clear();
+            }
         });
 
         let svc_chips: Vec<(String, String)> = app
@@ -446,13 +462,13 @@ fn render_live_logs(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
             ui.add_space(SPACE_XS);
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new("Filter by service:")
-                        .size(TEXT_META)
+                    RichText::new("Service:")
+                        .size(TEXT_CAPTION)
                         .color(p.text_muted),
                 );
                 for (sid, sname) in &svc_chips {
                     let sel = app.log_selected_services.contains(sid);
-                    if ui.selectable_label(sel, sname).clicked() {
+                    if filter_chip(ui, p, sel, sname).clicked() {
                         if sel {
                             app.log_selected_services.remove(sid);
                         } else {
@@ -467,56 +483,67 @@ fn render_live_logs(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
 
     ui.add_space(SPACE_SM);
 
+    let well_h = (ui.available_height() - 12.0).max(220.0);
     egui::Frame::new()
         .fill(p.bg_drawer)
-        .stroke(egui::Stroke::new(1.0, p.border))
+        .stroke(egui::Stroke::new(1.0, p.drawer_border))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::same(14))
         .show(ui, |ui| {
-            ui.set_min_height(460.0);
-            if app.merged_logs.is_empty() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(80.0);
-                    draw_icon(ui, Icon::Logs, 32.0, egui::Color32::from_rgb(120, 130, 148));
-                    ui.add_space(SPACE_SM);
-                    ui.label(
-                        RichText::new("No logs yet")
-                            .size(TEXT_SECTION)
-                            .strong()
-                            .color(egui::Color32::from_rgb(210, 218, 230)),
-                    );
-                    ui.label(
-                        RichText::new("Logs stream here in real time once you start a service. Secrets are redacted automatically.")
-                            .size(TEXT_META)
-                            .color(egui::Color32::from_rgb(148, 160, 180)),
-                    );
-                });
-            } else {
-                egui::ScrollArea::vertical()
-                    .stick_to_bottom(app.log_auto_scroll)
-                    .show(ui, |ui| {
-                        for entry in &app.merged_logs {
-                            ui.horizontal(|ui| {
-                                let stream_col = match entry.stream {
-                                    LogStream::Stderr => p.err,
-                                    LogStream::System => p.info,
-                                    LogStream::Stdout => egui::Color32::from_rgb(148, 160, 180),
-                                };
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} [{:>12}]",
-                                        entry.timestamp.format("%H:%M:%S"),
-                                        truncate(&entry.service_name, 12)
-                                    ))
-                                    .monospace()
-                                    .size(TEXT_CAPTION)
-                                    .color(stream_col),
-                                );
-                                ui.label(spans_to_layout_job(&entry.spans, entry.stream, TEXT_MONO));
-                            });
-                        }
+            crate::design_system::dark_well_scope(ui, p, |ui| {
+                ui.set_min_height(well_h);
+                if app.merged_logs.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((well_h * 0.25).max(32.0));
+                        draw_icon(ui, Icon::Logs, 32.0, p.drawer_muted);
+                        ui.add_space(SPACE_SM);
+                        ui.label(
+                            RichText::new("No logs yet")
+                                .size(TEXT_SECTION)
+                                .strong()
+                                .color(p.drawer_fg),
+                        );
+                        ui.label(
+                            RichText::new("Logs stream here in real time once you start a service. Secrets are redacted automatically.")
+                                .size(TEXT_META)
+                                .color(p.drawer_muted),
+                        );
                     });
-            }
+                } else {
+                    egui::ScrollArea::both()
+                        .id_salt("live_logs_scroll")
+                        .max_height(well_h)
+                        .stick_to_bottom(app.log_auto_scroll)
+                        .show(ui, |ui| {
+                            for entry in &app.merged_logs {
+                                ui.horizontal(|ui| {
+                                    // Always use light-on-dark tokens on permanently dark `bg_drawer` (fixes Light Mode WCAG AA).
+                                    let stream_col = match entry.stream {
+                                        LogStream::Stderr => p.drawer_err,
+                                        LogStream::System => p.drawer_info,
+                                        LogStream::Stdout => p.drawer_muted,
+                                    };
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} [{:>12}]",
+                                            entry.timestamp.format("%H:%M:%S"),
+                                            truncate(&entry.service_name, 12)
+                                        ))
+                                        .monospace()
+                                        .size(TEXT_CAPTION)
+                                        .color(stream_col),
+                                    )
+                                    .on_hover_text(&entry.service_name);
+                                    ui.label(spans_to_layout_job(
+                                        &entry.spans,
+                                        entry.stream,
+                                        TEXT_MONO,
+                                    ));
+                                });
+                            }
+                        });
+                }
+            });
         });
 }
 
@@ -536,7 +563,7 @@ pub fn render_ports(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
         .count();
 
     if conflicts_count == 0 {
-        subtle_panel(p).show(ui, |ui| {
+        tinted_banner(p.ok).show(ui, |ui| {
             ui.horizontal(|ui| {
                 draw_icon(ui, Icon::Check, 16.0, p.ok);
                 ui.label(
@@ -549,8 +576,8 @@ pub fn render_ports(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
             });
         });
     } else {
-        subtle_panel(p).show(ui, |ui| {
-            ui.horizontal(|ui| {
+        tinted_banner(p.err).show(ui, |ui| {
+            ui.horizontal_top(|ui| {
                 draw_icon(ui, Icon::Alert, 16.0, p.err);
                 ui.label(
                     RichText::new(format!(
@@ -572,18 +599,27 @@ pub fn render_ports(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                 p,
                 &mut app.port_search,
                 "Search port, app, PID, or address…",
-                260.0,
+                240.0,
             );
             ui.checkbox(&mut app.port_only_conflicts, "Conflicts only");
-            ui.separator();
+            if icon_button(ui, p, Icon::Refresh, "Refresh listening ports", None).clicked() {
+                app.set_busy("Scanning ports…");
+                let _ = app.engine.send(EngineCommand::RefreshPorts);
+            }
             ui.label(
                 RichText::new("Check port:")
                     .size(TEXT_META)
                     .color(p.text_muted),
             );
-            ui.add(egui::TextEdit::singleline(&mut app.port_check_input).desired_width(68.0));
-            if secondary_button(ui, p, Some(Icon::Search), "Check").clicked()
+            let te = ui.add(
+                egui::TextEdit::singleline(&mut app.port_check_input)
+                    .hint_text("3000")
+                    .desired_width(68.0),
+            );
+            let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (secondary_button(ui, p, Some(Icon::Search), "Check").clicked() || enter)
                 && let Ok(port) = app.port_check_input.trim().parse::<u16>()
+                && port > 0
             {
                 let _ = app.engine.send(EngineCommand::CheckPort { port });
             }
@@ -600,18 +636,12 @@ pub fn render_ports(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                 );
                 if let Some(sug) = res.suggested_free_port {
                     ui.label(
-                        RichText::new(format!("Free suggestion: {sug}"))
+                        RichText::new(format!("Free: {sug}"))
                             .size(TEXT_META)
                             .color(p.text_secondary),
                     );
                 }
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon_button(ui, p, Icon::Refresh, "Refresh listening ports", None).clicked() {
-                    app.set_busy("Scanning ports…");
-                    let _ = app.engine.send(EngineCommand::RefreshPorts);
-                }
-            });
         });
         ui.add_space(SPACE_XS);
         ui.horizontal_wrapped(|ui| {
@@ -625,7 +655,7 @@ pub fn render_ports(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
             ] {
                 let s = qp.to_string();
                 let active = app.port_search == s;
-                if ui.selectable_label(active, &s).clicked() {
+                if filter_chip(ui, p, active, &s).clicked() {
                     if active {
                         app.port_search.clear();
                     } else {
@@ -671,72 +701,93 @@ pub fn render_ports(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
     }
 
     card(p).show(ui, |ui| {
-        egui::Grid::new("ports_table_ds")
-            .striped(true)
-            .num_columns(7)
-            .spacing([16.0, 8.0])
+        let compact_ports = ui.available_width() < 620.0;
+        let num_cols = if compact_ports { 5 } else { 7 };
+        egui::ScrollArea::horizontal()
+            .id_salt("ports_table_scroll")
             .show(ui, |ui| {
-                for hdr in [
-                    "Port",
-                    "Protocol",
-                    "Address",
-                    "PID",
-                    "Application",
-                    "Status",
-                    "Action",
-                ] {
-                    ui.label(
-                        RichText::new(hdr)
-                            .strong()
-                            .size(TEXT_CAPTION)
-                            .color(p.text_muted),
-                    );
-                }
-                ui.end_row();
-
-                for l in rows {
-                    ui.label(
-                        RichText::new(l.port.to_string())
-                            .monospace()
-                            .strong()
-                            .size(TEXT_MONO),
-                    );
-                    status_badge(ui, Icon::Ports, l.ip_family.display_label(), p.info);
-                    ui.label(
-                        RichText::new(&l.bind_addr)
-                            .monospace()
-                            .size(TEXT_META)
-                            .color(p.text_secondary),
-                    );
-                    ui.label(RichText::new(l.pid.to_string()).monospace().size(TEXT_META));
-                    let app_lbl = l.managed_service_name.as_deref().unwrap_or(&l.process_name);
-                    ui.label(RichText::new(app_lbl).size(TEXT_BODY));
-                    if l.is_managed {
-                        status_badge(ui, Icon::Dot, "Managed", p.ok);
-                    } else if l.conflicts_with_service_id.is_some() {
-                        status_badge(ui, Icon::Alert, "Conflict", p.err);
-                    } else {
-                        status_badge(ui, Icon::ExternalLink, "External", p.text_muted);
-                    }
-                    if l.conflicts_with_service_id.is_some()
-                        || (l.is_external && l.is_owned_by_current_user)
-                    {
-                        if secondary_button(ui, p, Some(Icon::Wrench), "Resolve").clicked() {
-                            app.conflict_modal = Some(ConflictModalState {
-                                listener: l.clone(),
-                                conflicting_service_id: l.conflicts_with_service_id.clone(),
-                                suggested_port: devpanel_core::system::find_next_free_port(
-                                    l.port.saturating_add(1),
-                                    100,
-                                ),
-                                confirmed_stop: false,
-                            });
+                egui::Grid::new("ports_table_ds")
+                    .striped(true)
+                    .num_columns(num_cols)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        let headers: &[&str] = if compact_ports {
+                            &["Port", "Address", "Application", "Status", "Action"]
+                        } else {
+                            &[
+                                "Port",
+                                "Protocol",
+                                "Address",
+                                "PID",
+                                "Application",
+                                "Status",
+                                "Action",
+                            ]
+                        };
+                        for hdr in headers {
+                            ui.label(
+                                RichText::new(*hdr)
+                                    .strong()
+                                    .size(TEXT_CAPTION)
+                                    .color(p.text_muted),
+                            );
                         }
-                    } else {
-                        ui.label(RichText::new("—").color(p.text_muted));
-                    }
-                    ui.end_row();
-                }
+                        ui.end_row();
+
+                        for l in rows {
+                            ui.label(
+                                RichText::new(l.port.to_string())
+                                    .monospace()
+                                    .strong()
+                                    .size(TEXT_MONO),
+                            );
+                            if !compact_ports {
+                                status_badge(ui, Icon::Ports, l.ip_family.display_label(), p.info);
+                            }
+                            ui.label(
+                                RichText::new(truncate(&l.bind_addr, 24))
+                                    .monospace()
+                                    .size(TEXT_META)
+                                    .color(p.text_secondary),
+                            )
+                            .on_hover_text(&l.bind_addr);
+                            if !compact_ports {
+                                ui.label(
+                                    RichText::new(l.pid.to_string()).monospace().size(TEXT_META),
+                                );
+                            }
+                            let app_lbl =
+                                l.managed_service_name.as_deref().unwrap_or(&l.process_name);
+                            ui.label(RichText::new(truncate(app_lbl, 28)).size(TEXT_BODY))
+                                .on_hover_text(app_lbl);
+                            if l.is_managed {
+                                status_badge(ui, Icon::Dot, "Managed", p.ok);
+                            } else if l.conflicts_with_service_id.is_some() {
+                                status_badge(ui, Icon::Alert, "Conflict", p.err);
+                            } else {
+                                status_badge(ui, Icon::ExternalLink, "External", p.text_muted);
+                            }
+                            if l.conflicts_with_service_id.is_some()
+                                || (l.is_external && l.is_owned_by_current_user)
+                            {
+                                if secondary_button(ui, p, Some(Icon::Wrench), "Resolve").clicked()
+                                {
+                                    app.conflict_modal = Some(ConflictModalState {
+                                        listener: l.clone(),
+                                        conflicting_service_id: l.conflicts_with_service_id.clone(),
+                                        suggested_port: devpanel_core::system::find_next_free_port(
+                                            l.port.saturating_add(1),
+                                            100,
+                                        ),
+                                        confirmed_stop: false,
+                                    });
+                                }
+                            } else {
+                                ui.label(RichText::new("—").size(TEXT_META).color(p.text_muted));
+                            }
+                            ui.end_row();
+                        }
+                    });
             });
     });
 }

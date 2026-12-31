@@ -117,10 +117,16 @@ pub struct ClipboardWatcher {
 
 impl ClipboardWatcher {
     pub fn new() -> Self {
+        let mut clipboard = arboard::Clipboard::new().ok();
+        // Seed existing clipboard text without recording pre-launch secrets or misattributing apps.
+        let last_text = clipboard
+            .as_mut()
+            .and_then(|cb| cb.get_text().ok())
+            .unwrap_or_default();
         Self {
-            clipboard: arboard::Clipboard::new().ok(),
+            clipboard,
             last_poll: Instant::now(),
-            last_text: String::new(),
+            last_text,
         }
     }
 
