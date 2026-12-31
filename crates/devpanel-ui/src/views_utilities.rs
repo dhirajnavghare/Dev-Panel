@@ -2,8 +2,8 @@
 
 use crate::app::DevPanelApp;
 use crate::design_system::{
-    Icon, SPACE_SM, SPACE_XS, TEXT_BODY, TEXT_CAPTION, TEXT_META, TEXT_MONO, card, draw_icon,
-    primary_button, secondary_button, section_header, segmented_tabs, status_badge, subtle_panel,
+    Icon, SPACE_SM, SPACE_XS, TEXT_BODY, TEXT_CAPTION, TEXT_META, TEXT_MONO, card, primary_button,
+    secondary_button, section_header, segmented_tabs, status_badge, subtle_panel,
 };
 use crate::theme::{Palette, format_bytes};
 use devpanel_core::file_utils::{
@@ -19,7 +19,7 @@ use devpanel_core::system_utils::{
     list_ssh_public_keys, lookup_public_ip_on_demand, open_ssh_terminal, read_dns_config,
     read_hosts_file,
 };
-use egui::{Color32, RichText, Ui};
+use egui::{Align, Layout, RichText, Ui};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,18 +278,22 @@ pub fn render_file_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                         },
                         if b.identical { p.ok } else { p.warn },
                     );
+                    let off_str = match b.first_diff_offset {
+                        Some(off) => format!("byte {off}"),
+                        None => "none".into(),
+                    };
                     ui.label(format!(
-                        "Left: {} · Right: {} · First diff offset: {:?}",
+                        "Left: {} · Right: {} · First diff: {off_str}",
                         format_bytes(b.left_size),
                         format_bytes(b.right_size),
-                        b.first_diff_offset
                     ));
                 });
             }
             if let Some(ref lines) = app.utils_state.diff_lines {
                 ui.add_space(SPACE_XS);
                 card(p).show(ui, |ui| {
-                    egui::ScrollArea::vertical()
+                    egui::ScrollArea::both()
+                        .id_salt("file_diff_scroll")
                         .max_height(360.0)
                         .show(ui, |ui| {
                             for l in lines.iter().take(400) {
@@ -306,16 +310,49 @@ pub fn render_file_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                                 );
                             }
                         });
+                    if lines.len() > 400 {
+                        ui.label(
+                            RichText::new(format!("Showing first 400 of {} lines.", lines.len()))
+                                .size(TEXT_CAPTION)
+                                .color(p.text_muted),
+                        );
+                    }
                 });
             }
             if let Some(ref dd) = app.utils_state.dir_diff {
                 ui.add_space(SPACE_XS);
                 card(p).show(ui, |ui| {
-                    for it in dd.iter().take(200) {
+                    egui::ScrollArea::both()
+                        .id_salt("dir_diff_scroll")
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            for it in dd.iter().take(200) {
+                                let status_lbl = match it.status {
+                                    devpanel_core::file_utils::DirCompareStatus::OnlyLeft => {
+                                        "Only Left"
+                                    }
+                                    devpanel_core::file_utils::DirCompareStatus::OnlyRight => {
+                                        "Only Right"
+                                    }
+                                    devpanel_core::file_utils::DirCompareStatus::Modified => {
+                                        "Modified"
+                                    }
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{status_lbl}: {}",
+                                        it.rel_path.display()
+                                    ))
+                                    .monospace()
+                                    .size(TEXT_CAPTION),
+                                );
+                            }
+                        });
+                    if dd.len() > 200 {
                         ui.label(
-                            RichText::new(format!("{:?}: {}", it.status, it.rel_path.display()))
-                                .monospace()
-                                .size(TEXT_CAPTION),
+                            RichText::new(format!("Showing first 200 of {} entries.", dd.len()))
+                                .size(TEXT_CAPTION)
+                                .color(p.text_muted),
                         );
                     }
                 });
@@ -347,11 +384,20 @@ pub fn render_file_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                     ] {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(lbl).strong());
-                            if ui.small_button("Copy").clicked() {
+                            let c_lbl = if app.is_recently_copied(lbl) {
+                                "Copied!"
+                            } else {
+                                "Copy"
+                            };
+                            if crate::design_system::compact_button(ui, c_lbl).clicked() {
                                 app.copy_with_feedback(ui.ctx(), lbl, val.clone(), "Copied hash.");
                             }
                         });
-                        ui.label(RichText::new(val).monospace().size(TEXT_CAPTION));
+                        egui::ScrollArea::horizontal()
+                            .id_salt(("hash_val", lbl))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(val).monospace().size(TEXT_CAPTION));
+                            });
                     }
                 }
             });
@@ -847,9 +893,10 @@ pub fn render_system_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                     "/etc/hosts Viewer & Preview Generator",
                     Some("DevPanel never runs silent sudo. Preview changes below before applying manually with authorization."),
                 );
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut app.utils_state.new_host_ip).desired_width(120.0));
-                    ui.add(egui::TextEdit::singleline(&mut app.utils_state.new_host_name).desired_width(200.0));
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut app.utils_state.new_host_ip).hint_text("127.0.0.1").desired_width(120.0));
+                    let hw = (ui.available_width() - 280.0).clamp(130.0, 240.0);
+                    ui.add(egui::TextEdit::singleline(&mut app.utils_state.new_host_name).hint_text("local.test").desired_width(hw));
                     if secondary_button(ui, p, Some(Icon::Plus), "Add to Preview").clicked() {
                         let ip = app.utils_state.new_host_ip.trim();
                         let host = app.utils_state.new_host_name.trim();
@@ -982,40 +1029,81 @@ pub fn render_system_utils(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
             });
         }
     }
-
-    let _ = (Color32::TRANSPARENT, draw_icon);
 }
 
 fn path_picker_row(ui: &mut Ui, p: &Palette, label: &str, value: &mut String, pick_dir: bool) {
-    ui.horizontal(|ui| {
+    let avail = ui.available_width();
+    let btn_reserve = if pick_dir { 104.0 } else { 188.0 };
+    if avail >= 420.0 {
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(52.0, 24.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(RichText::new(label).size(TEXT_META).color(p.text_muted));
+                },
+            );
+            let input_w = (ui.available_width() - btn_reserve).clamp(110.0, 620.0);
+            ui.add(
+                egui::TextEdit::singleline(value)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(input_w),
+            );
+            if secondary_button(
+                ui,
+                p,
+                Some(Icon::Folder),
+                if pick_dir { "Folder…" } else { "File…" },
+            )
+            .clicked()
+            {
+                let picked = if pick_dir {
+                    rfd::FileDialog::new().pick_folder()
+                } else {
+                    rfd::FileDialog::new().pick_file()
+                };
+                if let Some(pt) = picked {
+                    *value = pt.to_string_lossy().into_owned();
+                }
+            }
+            if !pick_dir
+                && secondary_button(ui, p, Some(Icon::Folder), "Folder…").clicked()
+                && let Some(pt) = rfd::FileDialog::new().pick_folder()
+            {
+                *value = pt.to_string_lossy().into_owned();
+            }
+        });
+    } else {
         ui.label(RichText::new(label).size(TEXT_META).color(p.text_muted));
         ui.add(
             egui::TextEdit::singleline(value)
                 .font(egui::TextStyle::Monospace)
-                .desired_width(300.0),
+                .desired_width(f32::INFINITY),
         );
-        if secondary_button(
-            ui,
-            p,
-            Some(Icon::Folder),
-            if pick_dir { "Folder…" } else { "File…" },
-        )
-        .clicked()
-        {
-            let picked = if pick_dir {
-                rfd::FileDialog::new().pick_folder()
-            } else {
-                rfd::FileDialog::new().pick_file()
-            };
-            if let Some(pt) = picked {
+        ui.horizontal_wrapped(|ui| {
+            if secondary_button(
+                ui,
+                p,
+                Some(Icon::Folder),
+                if pick_dir { "Folder…" } else { "File…" },
+            )
+            .clicked()
+            {
+                let picked = if pick_dir {
+                    rfd::FileDialog::new().pick_folder()
+                } else {
+                    rfd::FileDialog::new().pick_file()
+                };
+                if let Some(pt) = picked {
+                    *value = pt.to_string_lossy().into_owned();
+                }
+            }
+            if !pick_dir
+                && secondary_button(ui, p, Some(Icon::Folder), "Folder…").clicked()
+                && let Some(pt) = rfd::FileDialog::new().pick_folder()
+            {
                 *value = pt.to_string_lossy().into_owned();
             }
-        }
-        if !pick_dir
-            && secondary_button(ui, p, Some(Icon::Folder), "Folder…").clicked()
-            && let Some(pt) = rfd::FileDialog::new().pick_folder()
-        {
-            *value = pt.to_string_lossy().into_owned();
-        }
-    });
+        });
+    }
 }

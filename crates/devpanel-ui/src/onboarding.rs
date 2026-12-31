@@ -1,11 +1,12 @@
 use crate::app::{DevPanelApp, NavView, ProjectsTab, ServicesTab};
 use crate::design_system::{
-    Icon, RADIUS_MD, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_BODY, TEXT_META, TEXT_MONO, TEXT_TITLE,
-    draw_icon, kbd_chip, primary_button, secondary_button, status_badge, subtle_panel,
+    Icon, RADIUS_LG, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_BODY, TEXT_META, TEXT_MONO, TEXT_TITLE,
+    clamped_modal_size, draw_icon, inset_panel, kbd_chip, modal_backdrop, primary_button,
+    secondary_button, status_badge,
 };
 use crate::theme::Palette;
 use devpanel_core::runtime::EngineCommand;
-use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, RichText, Stroke};
+use egui::{Align, Align2, CornerRadius, Layout, Margin, RichText, Stroke};
 
 /// Interactive 7-step First-Run Setup Wizard helping newcomers onboard safely without a terminal.
 pub fn render_onboarding_wizard(app: &mut DevPanelApp, ctx: &egui::Context, p: &Palette) {
@@ -30,24 +31,26 @@ pub fn render_onboarding_wizard(app: &mut DevPanelApp, ctx: &egui::Context, p: &
         "Shortcuts & AI Agents",
     ];
 
+    if modal_backdrop(ctx, p, "onboarding_scrim", false) {
+        return;
+    }
+    let size = clamped_modal_size(ctx, egui::vec2(640.0, 460.0), 340.0, 320.0);
+    let body_max_h = (size.y - 165.0).max(120.0);
+
     egui::Window::new("DevPanel Setup Wizard")
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
+        .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .fixed_size(egui::vec2(600.0, 430.0))
+        .fixed_size(size)
         .frame(
             egui::Frame::new()
                 .fill(p.bg_card)
                 .stroke(Stroke::new(1.0, p.border_strong))
-                .corner_radius(CornerRadius::same(RADIUS_MD + 2))
+                .corner_radius(CornerRadius::same(RADIUS_LG))
                 .inner_margin(Margin::same(20))
-                .shadow(egui::Shadow {
-                    offset: [0, 14],
-                    blur: 32,
-                    spread: 0,
-                    color: Color32::from_black_alpha(if p.dark { 130 } else { 42 }),
-                }),
+                .shadow(ctx.global_style().visuals.window_shadow),
         )
         .show(ctx, |ui| {
             // Step indicator + Skip
@@ -89,7 +92,11 @@ pub fn render_onboarding_wizard(app: &mut DevPanelApp, ctx: &egui::Context, p: &
             ui.separator();
             ui.add_space(SPACE_MD);
 
-            match step {
+            egui::ScrollArea::vertical()
+                .id_salt(("onboarding_body", step))
+                .max_height(body_max_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| match step {
                 0 => {
                     ui.label(
                         RichText::new(
@@ -99,7 +106,8 @@ pub fn render_onboarding_wizard(app: &mut DevPanelApp, ctx: &egui::Context, p: &
                         .color(p.text_secondary),
                     );
                     ui.add_space(SPACE_MD);
-                    subtle_panel(p).show(ui, |ui| {
+                    inset_panel(p).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 8.0;
                         for (icon, badge, text) in [
                             (
@@ -161,7 +169,7 @@ pub fn render_onboarding_wizard(app: &mut DevPanelApp, ctx: &egui::Context, p: &
                     });
                     ui.add_space(SPACE_MD);
                     if let Some(ref snap) = app.snap {
-                        subtle_panel(p).show(ui, |ui| {
+                        inset_panel(p).show(ui, |ui| {
                             if snap.projects.is_empty() {
                                 ui.label(
                                     RichText::new(
@@ -192,7 +200,7 @@ pub fn render_onboarding_wizard(app: &mut DevPanelApp, ctx: &egui::Context, p: &
                 2 => {
                     ui.label(
                         RichText::new(
-                            "DevPanel inspects marker files (`pom.xml`, `build.gradle`, `package.json`, `artisan`, `Cargo.toml`, `compose.yml`) to propose runnable services.",
+                            "DevPanel inspects marker files (pom.xml, build.gradle, package.json, artisan, Cargo.toml, compose.yml) to propose runnable services.",
                         )
                         .size(TEXT_BODY)
                         .color(p.text_secondary),
@@ -205,7 +213,7 @@ pub fn render_onboarding_wizard(app: &mut DevPanelApp, ctx: &egui::Context, p: &
                             .flat_map(|pr| pr.services.iter())
                             .collect();
                         if svcs.is_empty() {
-                            subtle_panel(p).show(ui, |ui| {
+                            inset_panel(p).show(ui, |ui| {
                                 ui.label(
                                     RichText::new(
                                         "Add a project in Step 2 to preview discovered services here.",
@@ -215,32 +223,32 @@ pub fn render_onboarding_wizard(app: &mut DevPanelApp, ctx: &egui::Context, p: &
                                 );
                             });
                         } else {
-                            egui::ScrollArea::vertical()
-                                .max_height(190.0)
-                                .show(ui, |ui| {
-                                    for s in svcs {
-                                        subtle_panel(p).show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                if let Some(ref st) = s.stack {
-                                                    status_badge(
-                                                        ui,
-                                                        Icon::Layers,
-                                                        st.display_name(),
-                                                        p.accent,
-                                                    );
-                                                }
-                                                ui.label(RichText::new(&s.name).strong());
-                                                ui.label(
-                                                    RichText::new(s.display_command())
-                                                        .monospace()
-                                                        .size(TEXT_MONO)
-                                                        .color(p.text_muted),
-                                                );
-                                            });
-                                        });
-                                        ui.add_space(4.0);
-                                    }
+                            for s in svcs {
+                                inset_panel(p).show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if let Some(ref st) = s.stack {
+                                            status_badge(
+                                                ui,
+                                                Icon::Layers,
+                                                st.display_name(),
+                                                p.accent,
+                                            );
+                                        }
+                                        ui.label(RichText::new(&s.name).strong());
+                                    });
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(s.display_command())
+                                                .monospace()
+                                                .size(TEXT_MONO)
+                                                .color(p.text_muted),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(s.display_command());
                                 });
+                                ui.add_space(4.0);
+                            }
                         }
                     }
                 }
@@ -261,7 +269,7 @@ pub fn render_onboarding_wizard(app: &mut DevPanelApp, ctx: &egui::Context, p: &
                             .filter(|s| !s.approval.approved)
                             .collect();
                         if pending.is_empty() {
-                            subtle_panel(p).show(ui, |ui| {
+                            inset_panel(p).show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     draw_icon(ui, Icon::Check, 15.0, p.ok);
                                     ui.label(
@@ -274,49 +282,63 @@ pub fn render_onboarding_wizard(app: &mut DevPanelApp, ctx: &egui::Context, p: &
                                 });
                             });
                         } else {
-                            egui::ScrollArea::vertical()
-                                .max_height(190.0)
-                                .show(ui, |ui| {
-                                    for s in pending {
-                                        subtle_panel(p).show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                status_badge(
+                            if pending.len() > 1
+                                && secondary_button(ui, p, Some(Icon::Check), "Approve All Pending")
+                                    .clicked()
+                            {
+                                for s in &pending {
+                                    let _ = app.engine.send(EngineCommand::ApproveService {
+                                        service_id: s.id.clone(),
+                                    });
+                                }
+                            }
+                            ui.add_space(SPACE_XS);
+                            for s in pending {
+                                inset_panel(p).show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        status_badge(
+                                            ui,
+                                            Icon::Shield,
+                                            "Review Required",
+                                            p.warn,
+                                        );
+                                        ui.add(
+                                            egui::Label::new(RichText::new(&s.name).strong())
+                                                .truncate(),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if primary_button(
                                                     ui,
-                                                    Icon::Shield,
-                                                    "Review Required",
-                                                    p.warn,
-                                                );
-                                                ui.label(RichText::new(&s.name).strong());
-                                                ui.label(
-                                                    RichText::new(s.display_command())
-                                                        .monospace()
-                                                        .size(TEXT_MONO)
-                                                        .color(p.text_muted),
-                                                );
-                                                ui.with_layout(
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        if primary_button(
-                                                            ui,
-                                                            p,
-                                                            Some(Icon::Check),
-                                                            "Approve",
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            let _ = app.engine.send(
-                                                                EngineCommand::ApproveService {
-                                                                    service_id: s.id.clone(),
-                                                                },
-                                                            );
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                        });
-                                        ui.add_space(4.0);
-                                    }
+                                                    p,
+                                                    Some(Icon::Check),
+                                                    "Approve",
+                                                )
+                                                .clicked()
+                                                {
+                                                    let _ = app.engine.send(
+                                                        EngineCommand::ApproveService {
+                                                            service_id: s.id.clone(),
+                                                        },
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(s.display_command())
+                                                .monospace()
+                                                .size(TEXT_MONO)
+                                                .color(p.text_muted),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(s.display_command());
                                 });
+                                ui.add_space(4.0);
+                            }
                         }
                     }
                 }
@@ -329,7 +351,7 @@ pub fn render_onboarding_wizard(app: &mut DevPanelApp, ctx: &egui::Context, p: &
                         .color(p.text_secondary),
                     );
                     ui.add_space(SPACE_MD);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if primary_button(ui, p, Some(Icon::Play), "Start All Approved Services")
                             .clicked()
                         {
@@ -341,6 +363,7 @@ pub fn render_onboarding_wizard(app: &mut DevPanelApp, ctx: &egui::Context, p: &
                         {
                             app.active_view = NavView::Services;
                             app.services_tab = ServicesTab::SystemAndDocker;
+                            app.onboarding_force_open = false;
                         }
                     });
                 }
@@ -353,26 +376,28 @@ pub fn render_onboarding_wizard(app: &mut DevPanelApp, ctx: &egui::Context, p: &
                         .color(p.text_secondary),
                     );
                     ui.add_space(SPACE_SM);
-                    subtle_panel(p).show(ui, |ui| {
+                    inset_panel(p).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 8.0;
                         for (icon, label, desc) in [
                             (
                                 Icon::Logs,
-                                "Live Logs (Cmd+L)",
+                                "Live Logs (⌘L)",
                                 "Chronological ANSI-colored stream with search, pause scrolling, and secret redaction.",
                             ),
                             (
                                 Icon::Heart,
-                                "Health Doctor (Cmd+Shift+H)",
+                                "Health Doctor (⌘⇧H)",
                                 "One-click checks for PATH, Docker, permissions, ports, and crashed services.",
                             ),
                             (
                                 Icon::Ports,
-                                "Ports & Conflicts (Cmd+4)",
+                                "Ports & Conflicts (⌘4)",
                                 "Native macOS IPv4/IPv6/dual-stack listener view with safe resolution.",
                             ),
                         ] {
-                            ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
                                 status_badge(ui, icon, label, p.info);
                                 ui.label(
                                     RichText::new(desc)
@@ -390,15 +415,15 @@ pub fn render_onboarding_wizard(app: &mut DevPanelApp, ctx: &egui::Context, p: &
                             .color(p.text_secondary),
                     );
                     ui.add_space(SPACE_SM);
-                    subtle_panel(p).show(ui, |ui| {
+                    inset_panel(p).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 6.0;
                         for (shortcut, action) in [
-                            ("Cmd+K", "Open Command Palette (↑/↓ and Enter)"),
-                            ("Cmd+1..6", "Switch Overview, Projects, Services, Ports, Activity, Settings"),
-                            ("Cmd+O", "Add a project folder via native macOS picker"),
-                            ("Cmd+D", "Toggle bottom Output & Service Logs drawer"),
-                            ("Cmd+L", "Jump straight to Services → Live Logs"),
-                            ("Cmd+Shift+H", "Jump straight to Activity → Health Doctor"),
+                            ("⌘K", "Open Command Palette (↑/↓ and Enter)"),
+                            ("⌥Space", "Open Global Quick Launcher anywhere on macOS"),
+                            ("⌘1–5 / ⌘,", "Overview, Projects, Services, Ports, Activity, Settings"),
+                            ("⌘O", "Add a project folder via native macOS picker"),
+                            ("⌘D / ⌘\\", "Toggle bottom Output Drawer / collapse Sidebar"),
+                            ("⌘L / ⌘⇧H", "Jump to Live Logs or Health Doctor"),
                         ] {
                             ui.horizontal(|ui| {
                                 kbd_chip(ui, p, shortcut);
@@ -419,29 +444,25 @@ pub fn render_onboarding_wizard(app: &mut DevPanelApp, ctx: &egui::Context, p: &
                         .color(p.text_muted),
                     );
                 }
-            }
+            });
 
-            ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                ui.add_space(SPACE_XS);
-                ui.horizontal(|ui| {
-                    if step > 0 && secondary_button(ui, p, Some(Icon::ArrowLeft), "Back").clicked()
-                    {
-                        app.onboarding_step = step - 1;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if step < 6 {
-                            if primary_button(ui, p, Some(Icon::ArrowRight), "Next").clicked() {
-                                app.onboarding_step = step + 1;
-                            }
-                        } else if primary_button(ui, p, Some(Icon::Check), "Finish Setup").clicked()
-                        {
-                            app.onboarding_force_open = false;
-                            app.onboarding_step = 0;
-                            let _ = app.engine.send(EngineCommand::CompleteOnboarding);
+            ui.add_space(SPACE_XS);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if step > 0 && secondary_button(ui, p, Some(Icon::ArrowLeft), "Back").clicked() {
+                    app.onboarding_step = step - 1;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if step < 6 {
+                        if primary_button(ui, p, Some(Icon::ArrowRight), "Next").clicked() {
+                            app.onboarding_step = step + 1;
                         }
-                    });
+                    } else if primary_button(ui, p, Some(Icon::Check), "Finish Setup").clicked() {
+                        app.onboarding_force_open = false;
+                        app.onboarding_step = 0;
+                        let _ = app.engine.send(EngineCommand::CompleteOnboarding);
+                    }
                 });
-                ui.separator();
             });
         });
 }

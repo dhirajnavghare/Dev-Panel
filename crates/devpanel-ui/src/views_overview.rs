@@ -4,9 +4,10 @@ use crate::app::{
 };
 use crate::design_system::{
     Icon, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_BODY, TEXT_CAPTION, TEXT_HERO, TEXT_META,
-    TEXT_MONO, TEXT_SECTION, card, danger_button, draw_icon, empty_state, error_banner,
-    format_duration, icon_button, lifecycle_badge_info, metric_tile, primary_button, search_field,
-    secondary_button, section_header, segmented_tabs, status_badge, subtle_panel, time_greeting,
+    TEXT_MONO, TEXT_SECTION, card, compact_button, danger_button, draw_icon, empty_state,
+    error_banner, filter_chip, format_duration, header_with_actions, icon_button, inset_panel,
+    lifecycle_badge_info, metric_tile, primary_button, responsive_two_col, search_field,
+    secondary_button, section_header, segmented_tabs, status_badge, time_greeting, tinted_banner,
 };
 use crate::theme::{Palette, format_bytes};
 use devpanel_core::history::ConfidenceClass;
@@ -40,28 +41,64 @@ pub fn render_overview(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
 
     let counts = app.counts();
 
-    // Friendly greeting header
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(
-                RichText::new(time_greeting())
-                    .size(TEXT_HERO)
-                    .strong()
-                    .color(p.text_primary),
+    // Friendly greeting header (responsive: stacks actions cleanly when narrow)
+    let greeting_sub = if counts.running > 0 {
+        format!(
+            "{} service(s) running across {} project(s).",
+            counts.running, counts.active_projects
+        )
+    } else if counts.total_projects > 0 {
+        "Everything is quiet. Start a project or profile when you're ready.".into()
+    } else {
+        "Add your first project folder to run local services without the terminal.".into()
+    };
+    if ui.available_width() >= 580.0 {
+        ui.horizontal(|ui| {
+            let max_left = (ui.available_width() * 0.60).max(200.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(max_left, 0.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.label(
+                        RichText::new(time_greeting())
+                            .size(TEXT_HERO)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(&greeting_sub)
+                            .size(TEXT_BODY)
+                            .color(p.text_secondary),
+                    );
+                },
             );
-            let sub = if counts.running > 0 {
-                format!(
-                    "{} service(s) running across {} project(s).",
-                    counts.running, counts.active_projects
-                )
-            } else if counts.total_projects > 0 {
-                "Everything is quiet. Start a project or profile when you're ready.".into()
-            } else {
-                "Add your first project folder to run local services without the terminal.".into()
-            };
-            ui.label(RichText::new(sub).size(TEXT_BODY).color(p.text_secondary));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if primary_button(ui, p, Some(Icon::Plus), "Add Project").clicked() {
+                    app.open_folder_picker_add_project();
+                }
+                if counts.total_services > 0
+                    && secondary_button(ui, p, Some(Icon::Logs), "Live Logs").clicked()
+                {
+                    app.active_view = NavView::Services;
+                    app.services_tab = ServicesTab::LiveLogs;
+                    app.fetch_merged_logs_now();
+                }
+            });
         });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    } else {
+        ui.label(
+            RichText::new(time_greeting())
+                .size(TEXT_HERO)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.label(
+            RichText::new(&greeting_sub)
+                .size(TEXT_BODY)
+                .color(p.text_secondary),
+        );
+        ui.add_space(SPACE_XS);
+        ui.horizontal_wrapped(|ui| {
             if primary_button(ui, p, Some(Icon::Plus), "Add Project").clicked() {
                 app.open_folder_picker_add_project();
             }
@@ -73,7 +110,7 @@ pub fn render_overview(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                 app.fetch_merged_logs_now();
             }
         });
-    });
+    }
 
     ui.add_space(SPACE_LG);
 
@@ -110,10 +147,19 @@ pub fn render_overview(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
     } else {
         p.ok
     };
-    if ui.available_width() >= 760.0 {
-        ui.columns(4, |cols| {
-            metric_tile(
-                &mut cols[0],
+    let health_sub = format!(
+        "{} OK · {} warn · {} issue",
+        snap.doctor.ok_count, snap.doctor.warning_count, snap.doctor.error_count
+    );
+    let port_sub = if counts.port_conflicts == 0 {
+        "All clear"
+    } else {
+        "Click to resolve"
+    };
+    let render_kpi = |ui: &mut Ui, idx: usize, app: &mut DevPanelApp| match idx {
+        0 => {
+            if metric_tile(
+                ui,
                 p,
                 Icon::Services,
                 "Running Services",
@@ -124,9 +170,16 @@ pub fn render_overview(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                 } else {
                     p.text_muted
                 },
-            );
-            metric_tile(
-                &mut cols[1],
+            )
+            .clicked()
+            {
+                app.active_view = NavView::Services;
+                app.services_tab = ServicesTab::ProjectServices;
+            }
+        }
+        1 => {
+            if metric_tile(
+                ui,
                 p,
                 Icon::Projects,
                 "Active Projects",
@@ -137,97 +190,64 @@ pub fn render_overview(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                 } else {
                     p.text_muted
                 },
-            );
-            metric_tile(
-                &mut cols[2],
+            )
+            .clicked()
+            {
+                app.active_view = NavView::Projects;
+            }
+        }
+        2 => {
+            if metric_tile(
+                ui,
                 p,
                 Icon::Heart,
                 "System Health",
                 health_label,
-                &format!(
-                    "{} OK · {} warn · {} issue",
-                    snap.doctor.ok_count, snap.doctor.warning_count, snap.doctor.error_count
-                ),
+                &health_sub,
                 health_color,
-            );
-            metric_tile(
-                &mut cols[3],
+            )
+            .clicked()
+            {
+                app.active_view = NavView::Activity;
+                app.activity_tab = crate::app::ActivityTab::HealthDoctor;
+            }
+        }
+        _ => {
+            if metric_tile(
+                ui,
                 p,
                 Icon::Ports,
                 "Port Conflicts",
                 &format!("{}", counts.port_conflicts),
-                if counts.port_conflicts == 0 {
-                    "All clear"
-                } else {
-                    "Click Ports to resolve"
-                },
+                port_sub,
                 if counts.port_conflicts == 0 {
                     p.ok
                 } else {
                     p.err
                 },
-            );
+            )
+            .clicked()
+            {
+                app.active_view = NavView::Ports;
+                let _ = app.engine.send(EngineCommand::RefreshPorts);
+            }
+        }
+    };
+    if ui.available_width() >= 860.0 {
+        ui.columns(4, |cols| {
+            for (i, col) in cols.iter_mut().enumerate() {
+                render_kpi(col, i, app);
+            }
         });
     } else {
         ui.columns(2, |cols| {
-            metric_tile(
-                &mut cols[0],
-                p,
-                Icon::Services,
-                "Running Services",
-                &format!("{}", counts.running),
-                &format!("of {} configured", counts.total_services),
-                if counts.running > 0 {
-                    p.ok
-                } else {
-                    p.text_muted
-                },
-            );
-            metric_tile(
-                &mut cols[1],
-                p,
-                Icon::Projects,
-                "Active Projects",
-                &format!("{}", counts.active_projects),
-                &format!("of {} total", counts.total_projects),
-                if counts.active_projects > 0 {
-                    p.accent
-                } else {
-                    p.text_muted
-                },
-            );
+            render_kpi(&mut cols[0], 0, app);
+            render_kpi(&mut cols[1], 1, app);
         });
         ui.add_space(SPACE_SM);
         ui.columns(2, |cols| {
-            metric_tile(
-                &mut cols[0],
-                p,
-                Icon::Heart,
-                "System Health",
-                health_label,
-                &format!(
-                    "{} OK · {} warn · {} issue",
-                    snap.doctor.ok_count, snap.doctor.warning_count, snap.doctor.error_count
-                ),
-                health_color,
-            );
-            metric_tile(
-                &mut cols[1],
-                p,
-                Icon::Ports,
-                "Port Conflicts",
-                &format!("{}", counts.port_conflicts),
-                if counts.port_conflicts == 0 {
-                    "All clear"
-                } else {
-                    "Click Ports to resolve"
-                },
-                if counts.port_conflicts == 0 {
-                    p.ok
-                } else {
-                    p.err
-                },
-            );
+            render_kpi(&mut cols[0], 2, app);
+            render_kpi(&mut cols[1], 3, app);
         });
     }
 
@@ -265,17 +285,18 @@ pub fn render_overview(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
             card(p).show(ui, |ui| {
                 section_header(ui, p, "Recommended Next Steps", None);
                 ui.add_space(SPACE_SM);
+                ui.spacing_mut().item_spacing.y = SPACE_XS + 2.0;
                 if show_port_warn {
-                    ui.horizontal(|ui| {
-                        draw_icon(ui, Icon::Ports, 15.0, p.warn);
-                        ui.label(
-                            RichText::new(format!(
-                                "{} port conflict(s) detected across configured services.",
-                                counts.port_conflicts
-                            ))
-                            .size(TEXT_BODY),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    tinted_banner(p.warn).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            draw_icon(ui, Icon::Ports, 15.0, p.warn);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} port conflict(s) detected across configured services.",
+                                    counts.port_conflicts
+                                ))
+                                .size(TEXT_BODY),
+                            );
                             if secondary_button(ui, p, Some(Icon::Ports), "Inspect Ports").clicked()
                             {
                                 app.active_view = NavView::Ports;
@@ -285,16 +306,16 @@ pub fn render_overview(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                     });
                 }
                 if counts.issues > 0 {
-                    ui.horizontal(|ui| {
-                        draw_icon(ui, Icon::Alert, 15.0, p.err);
-                        ui.label(
-                            RichText::new(format!(
-                                "{} service(s) failed, crashed, or hit a port conflict.",
-                                counts.issues
-                            ))
-                            .size(TEXT_BODY),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    tinted_banner(p.err).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            draw_icon(ui, Icon::Alert, 15.0, p.err);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} service(s) failed, crashed, or hit a port conflict.",
+                                    counts.issues
+                                ))
+                                .size(TEXT_BODY),
+                            );
                             if secondary_button(ui, p, Some(Icon::Wrench), "Diagnose").clicked() {
                                 app.active_view = NavView::Activity;
                                 app.activity_tab = crate::app::ActivityTab::HealthDoctor;
@@ -303,16 +324,16 @@ pub fn render_overview(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                     });
                 }
                 if show_unapproved {
-                    ui.horizontal(|ui| {
-                        draw_icon(ui, Icon::Shield, 15.0, p.warn);
-                        ui.label(
-                            RichText::new(format!(
-                                "{} detected command(s) are waiting for your review before first launch.",
-                                counts.unapproved
-                            ))
-                            .size(TEXT_BODY),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    tinted_banner(p.warn).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            draw_icon(ui, Icon::Shield, 15.0, p.warn);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} detected command(s) are waiting for your review before first launch.",
+                                    counts.unapproved
+                                ))
+                                .size(TEXT_BODY),
+                            );
                             if secondary_button(ui, p, Some(Icon::Check), "Review Commands")
                                 .clicked()
                             {
@@ -323,19 +344,19 @@ pub fn render_overview(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                     });
                 }
                 if !snap.docker.any_daemon_ready {
-                    ui.horizontal(|ui| {
-                        draw_icon(ui, Icon::Info, 15.0, p.info);
-                        ui.label(
-                            RichText::new(
-                                snap.docker
-                                    .summary_warning
-                                    .as_deref()
-                                    .unwrap_or("Docker daemon is currently stopped."),
-                            )
-                            .size(TEXT_BODY)
-                            .color(p.text_secondary),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    tinted_banner(p.info).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            draw_icon(ui, Icon::Info, 15.0, p.info);
+                            ui.label(
+                                RichText::new(
+                                    snap.docker
+                                        .summary_warning
+                                        .as_deref()
+                                        .unwrap_or("Docker daemon is currently stopped."),
+                                )
+                                .size(TEXT_BODY)
+                                .color(p.text_secondary),
+                            );
                             if secondary_button(ui, p, Some(Icon::Refresh), "Re-check").clicked() {
                                 let _ = app.engine.send(EngineCommand::RefreshDocker);
                             }
@@ -346,194 +367,218 @@ pub fn render_overview(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
             ui.add_space(SPACE_LG);
         }
 
-        // Two-column balanced dashboard: Recent Projects | Quick Actions & Activity
-        ui.columns(2, |cols| {
-            // Left: Recent Projects
-            card(p).show(&mut cols[0], |ui| {
-                ui.horizontal(|ui| {
-                    section_header(ui, p, "Projects", Some("Recently updated"));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        // Responsive two-column dashboard: collapses cleanly to 1 column when narrow
+        responsive_two_col(
+            ui,
+            760.0,
+            app,
+            |ui, app| {
+                card(p).show(ui, |ui| {
+                    header_with_actions(ui, p, "Projects", Some("Recently updated"), 320.0, |ui| {
                         if secondary_button(ui, p, Some(Icon::ArrowRight), "View All").clicked() {
                             app.active_view = NavView::Projects;
                         }
                     });
-                });
-                ui.add_space(SPACE_SM);
-                let mut recent: Vec<Project> = snap.projects.clone();
-                let favs = &snap.config.favorite_project_ids;
-                recent.sort_by(|a, b| {
-                    let af = favs.contains(&a.id);
-                    let bf = favs.contains(&b.id);
-                    bf.cmp(&af).then_with(|| b.updated_at.cmp(&a.updated_at))
-                });
-                for pr in recent.iter().take(5) {
-                    let running = pr
-                        .services
-                        .iter()
-                        .filter(|s| {
-                            snap.statuses
-                                .get(&s.id)
-                                .is_some_and(|st| st.lifecycle == ServiceLifecycle::Running)
-                        })
-                        .count();
-                    subtle_panel(p).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            draw_icon(
-                                ui,
-                                if running > 0 { Icon::Dot } else { Icon::Folder },
-                                14.0,
-                                if running > 0 { p.ok } else { p.text_muted },
-                            );
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.label(RichText::new(&pr.name).strong().size(TEXT_BODY));
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{running}/{} running",
-                                        pr.services.len()
-                                    ))
-                                    .size(TEXT_META)
-                                    .color(p.text_muted),
+                    ui.add_space(SPACE_SM);
+                    let mut recent: Vec<Project> = snap.projects.clone();
+                    let favs = &snap.config.favorite_project_ids;
+                    recent.sort_by(|a, b| {
+                        let af = favs.contains(&a.id);
+                        let bf = favs.contains(&b.id);
+                        bf.cmp(&af).then_with(|| b.updated_at.cmp(&a.updated_at))
+                    });
+                    for pr in recent.iter().take(5) {
+                        let running = pr
+                            .services
+                            .iter()
+                            .filter(|s| {
+                                snap.statuses
+                                    .get(&s.id)
+                                    .is_some_and(|st| st.lifecycle == ServiceLifecycle::Running)
+                            })
+                            .count();
+                        inset_panel(p).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                draw_icon(
+                                    ui,
+                                    if running > 0 { Icon::Dot } else { Icon::Folder },
+                                    14.0,
+                                    if running > 0 { p.ok } else { p.text_muted },
                                 );
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if secondary_button(ui, p, None, "Open").clicked() {
-                                    app.selected_project_id = Some(pr.id.clone());
-                                    app.active_view = NavView::Projects;
-                                    app.projects_tab = ProjectsTab::Workspace;
-                                    let _ = app.engine.send(EngineCommand::LoadEnvViews {
-                                        project_id: pr.id.clone(),
-                                    });
-                                }
-                                if running > 0 {
-                                    if icon_button(
-                                        ui,
-                                        p,
-                                        Icon::Stop,
-                                        "Stop project services",
-                                        Some(p.err),
-                                    )
-                                    .clicked()
-                                    {
-                                        let _ = app.engine.send(EngineCommand::StopAllProject {
+                                let max_left = (ui.available_width() - 118.0).max(80.0);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(max_left, 0.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&pr.name).strong().size(TEXT_BODY),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(pr.root_path.to_string_lossy().as_ref());
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{running}/{} running",
+                                                pr.services.len()
+                                            ))
+                                            .size(TEXT_META)
+                                            .color(p.text_muted),
+                                        );
+                                    },
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if secondary_button(ui, p, None, "Open").clicked() {
+                                        app.selected_project_id = Some(pr.id.clone());
+                                        app.active_view = NavView::Projects;
+                                        app.projects_tab = ProjectsTab::Workspace;
+                                        let _ = app.engine.send(EngineCommand::LoadEnvViews {
                                             project_id: pr.id.clone(),
                                         });
                                     }
-                                } else if icon_button(
-                                    ui,
-                                    p,
-                                    Icon::Play,
-                                    "Start project services",
-                                    Some(p.ok),
-                                )
-                                .clicked()
-                                {
-                                    let _ = app.engine.send(EngineCommand::StartAllProject {
-                                        project_id: pr.id.clone(),
-                                    });
-                                }
+                                    if running > 0 {
+                                        if icon_button(
+                                            ui,
+                                            p,
+                                            Icon::Stop,
+                                            "Stop project services",
+                                            Some(p.err),
+                                        )
+                                        .clicked()
+                                        {
+                                            let _ =
+                                                app.engine.send(EngineCommand::StopAllProject {
+                                                    project_id: pr.id.clone(),
+                                                });
+                                        }
+                                    } else if icon_button(
+                                        ui,
+                                        p,
+                                        Icon::Play,
+                                        "Start project services",
+                                        Some(p.ok),
+                                    )
+                                    .clicked()
+                                    {
+                                        let _ = app.engine.send(EngineCommand::StartAllProject {
+                                            project_id: pr.id.clone(),
+                                        });
+                                    }
+                                });
                             });
                         });
-                    });
-                    ui.add_space(SPACE_XS);
-                }
-            });
-
-            // Right: Quick Actions + Recent Activity
-            cols[1].vertical(|ui| {
-                card(p).show(ui, |ui| {
-                    section_header(ui, p, "Quick Actions", None);
-                    ui.add_space(SPACE_SM);
-                    ui.horizontal_wrapped(|ui| {
-                        if secondary_button(ui, p, Some(Icon::Play), "Start All").clicked() {
-                            let _ = app.engine.send(EngineCommand::StartAll);
-                        }
-                        if secondary_button(ui, p, Some(Icon::Stop), "Stop All").clicked() {
-                            let _ = app.engine.send(EngineCommand::StopAll);
-                        }
-                        if secondary_button(ui, p, Some(Icon::Search), "Launcher").clicked() {
-                            app.launcher.open = true;
-                            app.launcher.query.clear();
-                            app.launcher.selected_idx = 0;
-                        }
-                        if secondary_button(ui, p, Some(Icon::Folder), "Files").clicked() {
-                            app.active_view = NavView::Files;
-                        }
-                        if secondary_button(ui, p, Some(Icon::Layers), "Workspaces").clicked() {
-                            app.active_view = NavView::Workspaces;
-                        }
-                        if secondary_button(ui, p, Some(Icon::Cpu), "Processes").clicked() {
-                            app.active_view = NavView::Processes;
-                            app.monitor_state.refresh_processes();
-                        }
-                        if secondary_button(ui, p, Some(Icon::Overview), "Storage").clicked() {
-                            app.active_view = NavView::Storage;
-                        }
-                        if secondary_button(ui, p, Some(Icon::Heart), "Health Doctor").clicked() {
-                            app.active_view = NavView::Activity;
-                            app.activity_tab = crate::app::ActivityTab::HealthDoctor;
-                            let _ = app.engine.send(EngineCommand::RunDoctor);
-                        }
-                    });
-                    if !snap.config.favorite_dirs.is_empty() {
                         ui.add_space(SPACE_XS);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new("Favorites:")
-                                    .size(TEXT_CAPTION)
-                                    .color(p.text_muted),
-                            );
-                            for fav in snap.config.favorite_dirs.iter().take(5) {
-                                let name = fav.file_name().unwrap_or_default().to_string_lossy();
-                                if secondary_button(ui, p, Some(Icon::Star), &name).clicked() {
-                                    app.explorer.navigate_to(fav.clone());
-                                    app.active_view = NavView::Files;
-                                }
-                            }
-                        });
                     }
                 });
-                ui.add_space(SPACE_MD);
-                card(p).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        section_header(ui, p, "Recent Activity", None);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            },
+            |ui, app| {
+                ui.vertical(|ui| {
+                    card(p).show(ui, |ui| {
+                        section_header(ui, p, "Quick Actions", None);
+                        ui.add_space(SPACE_SM);
+                        ui.horizontal_wrapped(|ui| {
+                            if secondary_button(ui, p, Some(Icon::Play), "Start All").clicked() {
+                                let _ = app.engine.send(EngineCommand::StartAll);
+                            }
+                            if secondary_button(ui, p, Some(Icon::Stop), "Stop All").clicked() {
+                                let _ = app.engine.send(EngineCommand::StopAll);
+                            }
+                            if secondary_button(ui, p, Some(Icon::Search), "Launcher").clicked() {
+                                app.cmd_palette_open = false;
+                                app.launcher.open = true;
+                                app.launcher.query.clear();
+                                app.launcher.selected_idx = 0;
+                            }
+                            if secondary_button(ui, p, Some(Icon::Folder), "Files").clicked() {
+                                app.active_view = NavView::Files;
+                            }
+                            if secondary_button(ui, p, Some(Icon::Layers), "Workspaces").clicked() {
+                                app.active_view = NavView::Workspaces;
+                            }
+                            if secondary_button(ui, p, Some(Icon::Cpu), "Processes").clicked() {
+                                app.active_view = NavView::Processes;
+                                app.monitor_state.refresh_processes();
+                            }
+                            if secondary_button(ui, p, Some(Icon::HardDrive), "Storage").clicked() {
+                                app.active_view = NavView::Storage;
+                            }
+                            if secondary_button(ui, p, Some(Icon::Heart), "Health Doctor").clicked()
+                            {
+                                app.active_view = NavView::Activity;
+                                app.activity_tab = crate::app::ActivityTab::HealthDoctor;
+                                let _ = app.engine.send(EngineCommand::RunDoctor);
+                            }
+                        });
+                        if !snap.config.favorite_dirs.is_empty() {
+                            ui.add_space(SPACE_XS);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new("Favorites:")
+                                        .size(TEXT_CAPTION)
+                                        .color(p.text_muted),
+                                );
+                                for fav in snap.config.favorite_dirs.iter().take(5) {
+                                    let raw_name = fav
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("/");
+                                    if secondary_button(ui, p, Some(Icon::Star), raw_name)
+                                        .on_hover_text(fav.to_string_lossy().as_ref())
+                                        .clicked()
+                                    {
+                                        app.explorer.navigate_to(fav.clone());
+                                        app.active_view = NavView::Files;
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(SPACE_MD);
+                    card(p).show(ui, |ui| {
+                        header_with_actions(ui, p, "Recent Activity", None, 300.0, |ui| {
                             if secondary_button(ui, p, Some(Icon::ArrowRight), "See All").clicked()
                             {
                                 app.active_view = NavView::Activity;
                                 app.activity_tab = crate::app::ActivityTab::Events;
                             }
                         });
-                    });
-                    ui.add_space(SPACE_SM);
-                    if snap.audit_events.is_empty() {
-                        ui.label(
-                            RichText::new(
-                                "Important actions like starts, stops, and approvals appear here.",
-                            )
-                            .size(TEXT_META)
-                            .color(p.text_muted),
-                        );
-                    } else {
-                        for ev in snap.audit_events.iter().take(5) {
-                            ui.horizontal(|ui| {
-                                draw_icon(
-                                    ui,
-                                    if ev.ok { Icon::Check } else { Icon::Alert },
-                                    12.0,
-                                    if ev.ok { p.ok } else { p.err },
-                                );
-                                ui.label(
-                                    RichText::new(format!("{}: {}", ev.action, ev.detail))
-                                        .size(TEXT_META)
-                                        .color(p.text_secondary),
-                                );
-                            });
+                        ui.add_space(SPACE_SM);
+                        if snap.audit_events.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "Important actions like starts, stops, and approvals appear here.",
+                                )
+                                .size(TEXT_META)
+                                .color(p.text_muted),
+                            );
+                        } else {
+                            for ev in snap.audit_events.iter().take(5) {
+                                ui.horizontal(|ui| {
+                                    draw_icon(
+                                        ui,
+                                        if ev.ok { Icon::Check } else { Icon::Alert },
+                                        12.0,
+                                        if ev.ok { p.ok } else { p.err },
+                                    );
+                                    let msg = format!("{}: {}", ev.action, ev.detail);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&msg)
+                                                .size(TEXT_META)
+                                                .color(p.text_secondary),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(msg);
+                                });
+                            }
                         }
-                    }
+                    });
                 });
-            });
-        });
+            },
+        );
     }
 }
 
@@ -542,7 +587,27 @@ pub fn render_overview(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
 // =========================================================================
 
 pub fn render_projects(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
-    ui.horizontal(|ui| {
+    if ui.available_width() >= 560.0 {
+        ui.horizontal(|ui| {
+            segmented_tabs(
+                ui,
+                p,
+                &mut app.projects_tab,
+                &[
+                    (ProjectsTab::Workspace, Icon::Projects, "My Projects"),
+                    (ProjectsTab::Discover, Icon::Search, "Discover & History"),
+                ],
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if primary_button(ui, p, Some(Icon::Plus), "Add Project").clicked() {
+                    app.open_folder_picker_add_project();
+                }
+                if secondary_button(ui, p, Some(Icon::Folder), "New Group").clicked() {
+                    app.group_modal_open = true;
+                }
+            });
+        });
+    } else {
         segmented_tabs(
             ui,
             p,
@@ -552,7 +617,8 @@ pub fn render_projects(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                 (ProjectsTab::Discover, Icon::Search, "Discover & History"),
             ],
         );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.add_space(SPACE_XS);
+        ui.horizontal_wrapped(|ui| {
             if primary_button(ui, p, Some(Icon::Plus), "Add Project").clicked() {
                 app.open_folder_picker_add_project();
             }
@@ -560,7 +626,7 @@ pub fn render_projects(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                 app.group_modal_open = true;
             }
         });
-    });
+    }
 
     ui.add_space(SPACE_LG);
 
@@ -650,7 +716,7 @@ fn render_projects_workspace(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
         .cloned()
         .collect();
 
-    // Horizontal project selector strip + full detail card below
+    // Horizontal project selector chips (visually distinct from primary CTAs)
     ui.horizontal_wrapped(|ui| {
         for pr in &visible_projects {
             let selected = app.selected_project_id.as_deref() == Some(pr.id.as_str());
@@ -664,9 +730,11 @@ fn render_projects_workspace(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                 })
                 .count();
             let lbl = format!("{} ({running}/{})", pr.name, pr.services.len());
-            if selected {
-                let _ = primary_button(ui, p, Some(Icon::Folder), &lbl);
-            } else if secondary_button(ui, p, Some(Icon::Folder), &lbl).clicked() {
+            if filter_chip(ui, p, selected, &lbl)
+                .on_hover_text(pr.root_path.to_string_lossy().as_ref())
+                .clicked()
+                && !selected
+            {
                 app.selected_project_id = Some(pr.id.clone());
                 let _ = app.engine.send(EngineCommand::LoadEnvViews {
                     project_id: pr.id.clone(),
@@ -704,231 +772,291 @@ fn render_projects_workspace(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
 
     ui.add_space(SPACE_MD);
 
-    // Project Detail Header Card
+    // Project Detail Header Card (responsive: stacks action cluster cleanly when narrow)
     card(p).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(&project.name)
-                            .size(20.0)
-                            .strong()
-                            .color(p.text_primary),
-                    );
-                    let is_fav_proj = snap.config.favorite_project_ids.contains(&project.id);
-                    if icon_button(
-                        ui,
-                        p,
-                        Icon::Heart,
-                        if is_fav_proj {
-                            "Unfavorite project"
-                        } else {
-                            "Favorite project"
-                        },
-                        is_fav_proj.then_some(p.warn),
-                    )
-                    .clicked()
-                    {
-                        let mut cfg = snap.config.clone();
-                        if let Some(pos) = cfg
-                            .favorite_project_ids
-                            .iter()
-                            .position(|id| id == &project.id)
-                        {
-                            cfg.favorite_project_ids.remove(pos);
-                        } else {
-                            cfg.favorite_project_ids.push(project.id.clone());
-                        }
-                        let _ = app
-                            .engine
-                            .send(EngineCommand::UpdateAppConfig { config: cfg });
-                    }
-                    for stack in &project.detected_stacks {
-                        status_badge(ui, Icon::Layers, stack.display_name(), p.accent);
-                    }
-                });
+        let render_title = |ui: &mut Ui, app: &mut DevPanelApp| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
+                    RichText::new(&project.name)
+                        .size(20.0)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                let is_fav_proj = snap.config.favorite_project_ids.contains(&project.id);
+                if icon_button(
+                    ui,
+                    p,
+                    Icon::Star,
+                    if is_fav_proj {
+                        "Unfavorite project"
+                    } else {
+                        "Favorite project"
+                    },
+                    is_fav_proj.then_some(p.warn),
+                )
+                .clicked()
+                {
+                    let mut cfg = snap.config.clone();
+                    if let Some(pos) = cfg
+                        .favorite_project_ids
+                        .iter()
+                        .position(|id| id == &project.id)
+                    {
+                        cfg.favorite_project_ids.remove(pos);
+                    } else {
+                        cfg.favorite_project_ids.push(project.id.clone());
+                    }
+                    let _ = app
+                        .engine
+                        .send(EngineCommand::UpdateAppConfig { config: cfg });
+                }
+                for stack in &project.detected_stacks {
+                    status_badge(ui, Icon::Layers, stack.display_name(), p.accent);
+                }
+            });
+            ui.add(
+                egui::Label::new(
                     RichText::new(project.root_path.to_string_lossy().as_ref())
                         .monospace()
                         .size(TEXT_META)
                         .color(p.text_muted),
-                );
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if danger_button(ui, p, Some(Icon::Trash), "Remove").clicked() {
-                    app.confirm_delete = Some(ConfirmDelete::Project {
-                        id: project.id.clone(),
-                        name: project.name.clone(),
-                    });
-                }
-                if secondary_button(ui, p, Some(Icon::Stop), "Stop All").clicked() {
-                    let _ = app.engine.send(EngineCommand::StopAllProject {
-                        project_id: project.id.clone(),
-                    });
-                }
-                if primary_button(ui, p, Some(Icon::Play), "Start All").clicked() {
-                    let _ = app.engine.send(EngineCommand::StartAllProject {
-                        project_id: project.id.clone(),
-                    });
-                }
-                if icon_button(
-                    ui,
-                    p,
-                    Icon::Refresh,
-                    "Re-detect stack, ports & quick actions",
-                    None,
                 )
-                .clicked()
-                {
-                    app.expo_info_cache.remove(&project.id);
-                    app.workbench_cache.remove(&project.id);
-                    let _ = app.engine.send(EngineCommand::RedetectProject {
-                        project_id: project.id.clone(),
-                    });
-                }
-                if icon_button(ui, p, Icon::Terminal, "Open Terminal here", None).clicked() {
-                    let _ = devpanel_core::macos_native::open_in_terminal(&project.root_path);
-                }
-                if icon_button(ui, p, Icon::Folder, "Browse in File Explorer", None).clicked() {
-                    app.explorer.navigate_to(project.root_path.clone());
-                    app.active_view = NavView::Files;
-                }
-                if icon_button(ui, p, Icon::ExternalLink, "Open folder in Finder", None).clicked()
-                    && let Err(e) =
-                        devpanel_core::macos_native::open_with_default(&project.root_path)
-                {
-                    app.push_toast(e.to_string(), true);
-                }
-                if secondary_button(ui, p, Some(Icon::Plus), "Add Service").clicked() {
-                    app.service_editor = Some(ServiceEditorState {
-                        is_new: true,
-                        project_id: project.id.clone(),
-                        service_id: format!("svc-{}", Uuid::new_v4().simple()),
-                        name: String::new(),
-                        command: String::new(),
-                        args_text: String::new(),
-                        use_shell: false,
-                        cwd: project.root_path.to_string_lossy().into_owned(),
-                        port_text: String::new(),
-                        url: String::new(),
-                        env_text: String::new(),
-                        env_file: ".env".into(),
-                        depends_on: BTreeSet::new(),
-                        probe_kind: ProbeKindChoice::None,
-                        probe_target: String::new(),
-                        restart_policy: RestartPolicy::Disabled,
-                        approve_on_save: true,
-                        source: CommandSource::UserCreated,
-                    });
-                }
+                .truncate(),
+            )
+            .on_hover_text(project.root_path.to_string_lossy().as_ref());
+        };
+        let render_actions = |ui: &mut Ui, app: &mut DevPanelApp| {
+            if primary_button(ui, p, Some(Icon::Play), "Start All").clicked() {
+                let _ = app.engine.send(EngineCommand::StartAllProject {
+                    project_id: project.id.clone(),
+                });
+            }
+            if secondary_button(ui, p, Some(Icon::Stop), "Stop All").clicked() {
+                let _ = app.engine.send(EngineCommand::StopAllProject {
+                    project_id: project.id.clone(),
+                });
+            }
+            if secondary_button(ui, p, Some(Icon::Plus), "Add Service").clicked() {
+                app.service_editor = Some(ServiceEditorState {
+                    is_new: true,
+                    project_id: project.id.clone(),
+                    service_id: format!("svc-{}", Uuid::new_v4().simple()),
+                    name: String::new(),
+                    command: String::new(),
+                    args_text: String::new(),
+                    use_shell: false,
+                    cwd: project.root_path.to_string_lossy().into_owned(),
+                    port_text: String::new(),
+                    url: String::new(),
+                    env_text: String::new(),
+                    env_file: ".env".into(),
+                    depends_on: BTreeSet::new(),
+                    probe_kind: ProbeKindChoice::None,
+                    probe_target: String::new(),
+                    restart_policy: RestartPolicy::Disabled,
+                    approve_on_save: true,
+                    source: CommandSource::UserCreated,
+                });
+            }
+            if icon_button(
+                ui,
+                p,
+                Icon::Refresh,
+                "Re-detect stack, ports & quick actions",
+                None,
+            )
+            .clicked()
+            {
+                app.expo_info_cache.remove(&project.id);
+                app.workbench_cache.remove(&project.id);
+                let _ = app.engine.send(EngineCommand::RedetectProject {
+                    project_id: project.id.clone(),
+                });
+            }
+            if icon_button(ui, p, Icon::Terminal, "Open Terminal here", None).clicked() {
+                let _ = devpanel_core::macos_native::open_in_terminal(&project.root_path);
+            }
+            if icon_button(ui, p, Icon::Folder, "Browse in File Explorer", None).clicked() {
+                app.explorer.navigate_to(project.root_path.clone());
+                app.active_view = NavView::Files;
+            }
+            if icon_button(ui, p, Icon::ExternalLink, "Open folder in Finder", None).clicked()
+                && let Err(e) = devpanel_core::macos_native::open_with_default(&project.root_path)
+            {
+                app.push_toast(e.to_string(), true);
+            }
+            if icon_button(
+                ui,
+                p,
+                Icon::Trash,
+                "Remove project from DevPanel",
+                Some(p.err),
+            )
+            .clicked()
+            {
+                app.confirm_delete = Some(ConfirmDelete::Project {
+                    id: project.id.clone(),
+                    name: project.name.clone(),
+                });
+            }
+        };
+
+        if ui.available_width() >= 860.0 {
+            ui.horizontal(|ui| {
+                let max_left = (ui.available_width() - 430.0).max(200.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(max_left, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| render_title(ui, app),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.horizontal_wrapped(|ui| render_actions(ui, app));
+                });
             });
-        });
+        } else {
+            render_title(ui, app);
+            ui.add_space(SPACE_SM);
+            ui.horizontal_wrapped(|ui| render_actions(ui, app));
+        }
 
         ui.add_space(SPACE_SM);
         ui.separator();
         ui.add_space(SPACE_SM);
 
-        // Runtime & Group row
+        // Runtime & Group row (each label paired with its ComboBox and width-capped)
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("Node.js:")
-                    .size(TEXT_META)
-                    .color(p.text_muted),
-            );
-            let cur_node = project
-                .runtime
-                .node_version
-                .clone()
-                .unwrap_or_else(|| "System Default".into());
-            egui::ComboBox::from_id_salt("proj_node_rt")
-                .selected_text(&cur_node)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(project.runtime.node_version.is_none(), "System Default")
-                        .clicked()
-                    {
-                        let mut updated = project.clone();
-                        updated.runtime.node_version = None;
-                        let _ = app
-                            .engine
-                            .send(EngineCommand::UpdateProject { project: updated });
-                    }
-                    for inst in &snap.runtimes.node {
-                        let sel = project.runtime.node_version.as_deref() == Some(inst.id.as_str())
-                            || project.runtime.node_version.as_deref()
-                                == Some(inst.version.as_str());
-                        if ui.selectable_label(sel, &inst.label).clicked() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Node.js:")
+                        .size(TEXT_META)
+                        .color(p.text_muted),
+                );
+                let cur_node = project
+                    .runtime
+                    .node_version
+                    .as_deref()
+                    .and_then(|v| {
+                        snap.runtimes
+                            .node
+                            .iter()
+                            .find(|i| i.id == v || i.version == v)
+                            .map(|i| i.label.clone())
+                            .or_else(|| Some(v.to_string()))
+                    })
+                    .unwrap_or_else(|| "System Default".into());
+                egui::ComboBox::from_id_salt("proj_node_rt")
+                    .width(180.0)
+                    .selected_text(&cur_node)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                project.runtime.node_version.is_none(),
+                                "System Default",
+                            )
+                            .clicked()
+                        {
                             let mut updated = project.clone();
-                            updated.runtime.node_version = Some(inst.id.clone());
+                            updated.runtime.node_version = None;
                             let _ = app
                                 .engine
                                 .send(EngineCommand::UpdateProject { project: updated });
                         }
-                    }
-                });
+                        for inst in &snap.runtimes.node {
+                            let sel = project.runtime.node_version.as_deref()
+                                == Some(inst.id.as_str())
+                                || project.runtime.node_version.as_deref()
+                                    == Some(inst.version.as_str());
+                            if ui.selectable_label(sel, &inst.label).clicked() {
+                                let mut updated = project.clone();
+                                updated.runtime.node_version = Some(inst.id.clone());
+                                let _ = app
+                                    .engine
+                                    .send(EngineCommand::UpdateProject { project: updated });
+                            }
+                        }
+                    });
+            });
 
-            ui.label(RichText::new("Java:").size(TEXT_META).color(p.text_muted));
-            let cur_java = project
-                .runtime
-                .java_version
-                .clone()
-                .unwrap_or_else(|| "System Default".into());
-            egui::ComboBox::from_id_salt("proj_java_rt")
-                .selected_text(&cur_java)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(project.runtime.java_version.is_none(), "System Default")
-                        .clicked()
-                    {
-                        let mut updated = project.clone();
-                        updated.runtime.java_version = None;
-                        let _ = app
-                            .engine
-                            .send(EngineCommand::UpdateProject { project: updated });
-                    }
-                    for inst in &snap.runtimes.java {
-                        let sel = project.runtime.java_version.as_deref() == Some(inst.id.as_str())
-                            || project.runtime.java_version.as_deref()
-                                == Some(inst.version.as_str());
-                        if ui.selectable_label(sel, &inst.label).clicked() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Java:").size(TEXT_META).color(p.text_muted));
+                let cur_java = project
+                    .runtime
+                    .java_version
+                    .as_deref()
+                    .and_then(|v| {
+                        snap.runtimes
+                            .java
+                            .iter()
+                            .find(|i| i.id == v || i.version == v)
+                            .map(|i| i.label.clone())
+                            .or_else(|| Some(v.to_string()))
+                    })
+                    .unwrap_or_else(|| "System Default".into());
+                egui::ComboBox::from_id_salt("proj_java_rt")
+                    .width(180.0)
+                    .selected_text(&cur_java)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                project.runtime.java_version.is_none(),
+                                "System Default",
+                            )
+                            .clicked()
+                        {
                             let mut updated = project.clone();
-                            updated.runtime.java_version = Some(inst.id.clone());
+                            updated.runtime.java_version = None;
                             let _ = app
                                 .engine
                                 .send(EngineCommand::UpdateProject { project: updated });
                         }
-                    }
-                });
+                        for inst in &snap.runtimes.java {
+                            let sel = project.runtime.java_version.as_deref()
+                                == Some(inst.id.as_str())
+                                || project.runtime.java_version.as_deref()
+                                    == Some(inst.version.as_str());
+                            if ui.selectable_label(sel, &inst.label).clicked() {
+                                let mut updated = project.clone();
+                                updated.runtime.java_version = Some(inst.id.clone());
+                                let _ = app
+                                    .engine
+                                    .send(EngineCommand::UpdateProject { project: updated });
+                            }
+                        }
+                    });
+            });
 
-            ui.label(RichText::new("Group:").size(TEXT_META).color(p.text_muted));
-            let cur_grp = project
-                .group_id
-                .as_ref()
-                .and_then(|gid| snap.groups.iter().find(|g| &g.id == gid))
-                .map(|g| g.name.as_str())
-                .unwrap_or("None");
-            egui::ComboBox::from_id_salt("proj_group_sel")
-                .selected_text(cur_grp)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(project.group_id.is_none(), "None")
-                        .clicked()
-                    {
-                        let _ = app.engine.send(EngineCommand::AssignProjectGroup {
-                            project_id: project.id.clone(),
-                            group_id: None,
-                        });
-                    }
-                    for grp in &snap.groups {
-                        let sel = project.group_id.as_deref() == Some(grp.id.as_str());
-                        if ui.selectable_label(sel, &grp.name).clicked() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Group:").size(TEXT_META).color(p.text_muted));
+                let cur_grp = project
+                    .group_id
+                    .as_ref()
+                    .and_then(|gid| snap.groups.iter().find(|g| &g.id == gid))
+                    .map(|g| g.name.as_str())
+                    .unwrap_or("None");
+                egui::ComboBox::from_id_salt("proj_group_sel")
+                    .width(150.0)
+                    .selected_text(cur_grp)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(project.group_id.is_none(), "None")
+                            .clicked()
+                        {
                             let _ = app.engine.send(EngineCommand::AssignProjectGroup {
                                 project_id: project.id.clone(),
-                                group_id: Some(grp.id.clone()),
+                                group_id: None,
                             });
                         }
-                    }
-                });
+                        for grp in &snap.groups {
+                            let sel = project.group_id.as_deref() == Some(grp.id.as_str());
+                            if ui.selectable_label(sel, &grp.name).clicked() {
+                                let _ = app.engine.send(EngineCommand::AssignProjectGroup {
+                                    project_id: project.id.clone(),
+                                    group_id: Some(grp.id.clone()),
+                                });
+                            }
+                        }
+                    });
+            });
         });
     });
 
@@ -995,14 +1123,13 @@ fn render_projects_workspace(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
 
     // Custom Actions
     ui.add_space(SPACE_MD);
-    ui.horizontal(|ui| {
-        section_header(
-            ui,
-            p,
-            "Quick Actions",
-            Some("Tests, builds, migrations & custom scripts"),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    header_with_actions(
+        ui,
+        p,
+        "Quick Actions",
+        Some("Tests, builds, migrations & custom scripts"),
+        420.0,
+        |ui| {
             if secondary_button(ui, p, Some(Icon::Plus), "Add Action").clicked() {
                 app.action_editor = Some(ActionEditorState {
                     project_id: project.id.clone(),
@@ -1015,8 +1142,8 @@ fn render_projects_workspace(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                     approve_on_save: true,
                 });
             }
-        });
-    });
+        },
+    );
     ui.add_space(SPACE_XS);
     card(p).show(ui, |ui| {
         if project.custom_actions.is_empty() {
@@ -1028,9 +1155,19 @@ fn render_projects_workspace(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
         } else {
             ui.horizontal_wrapped(|ui| {
                 for act in &project.custom_actions {
+                    let cmd_preview = if act.args.is_empty() {
+                        act.command.clone()
+                    } else {
+                        format!("{} {}", act.command, act.args.join(" "))
+                    };
                     if act.approval.approved {
                         if secondary_button(ui, p, Some(Icon::Play), &act.name)
-                            .on_hover_text(act.description.as_deref().unwrap_or("Run action"))
+                            .on_hover_text(
+                                act.description
+                                    .as_deref()
+                                    .filter(|d| !d.is_empty())
+                                    .unwrap_or(&cmd_preview),
+                            )
                             .clicked()
                         {
                             let _ = app.engine.send(EngineCommand::RunCustomAction {
@@ -1046,7 +1183,7 @@ fn render_projects_workspace(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                         Some(Icon::Shield),
                         &format!("Approve: {}", act.name),
                     )
-                    .on_hover_text("Review and approve before first execution")
+                    .on_hover_text(format!("Approve command: {cmd_preview}"))
                     .clicked()
                     {
                         let _ = app.engine.send(EngineCommand::ApproveAction {
@@ -1061,21 +1198,20 @@ fn render_projects_workspace(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
 
     // Masked .env Variables
     ui.add_space(SPACE_MD);
-    ui.horizontal(|ui| {
-        section_header(
-            ui,
-            p,
-            "Environment Variables (.env)",
-            Some("Secrets are masked by default and scrubbed from logs."),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    header_with_actions(
+        ui,
+        p,
+        "Environment Variables (.env)",
+        Some("Secrets are masked by default and scrubbed from logs."),
+        420.0,
+        |ui| {
             if secondary_button(ui, p, Some(Icon::Refresh), "Load .env").clicked() {
                 let _ = app.engine.send(EngineCommand::LoadEnvViews {
                     project_id: project.id.clone(),
                 });
             }
-        });
-    });
+        },
+    );
     if let Some(entries) = app.env_views.get(&project.id).cloned() {
         ui.add_space(SPACE_XS);
         card(p).show(ui, |ui| {
@@ -1086,74 +1222,111 @@ fn render_projects_workspace(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                         .color(p.text_muted),
                 );
             } else {
-                egui::Grid::new("env_grid_ds")
-                    .num_columns(3)
-                    .spacing([14.0, 6.0])
+                egui::ScrollArea::horizontal()
+                    .id_salt(("env_scroll", &project.id))
                     .show(ui, |ui| {
-                        for entry in &entries {
-                            ui.label(
-                                RichText::new(&entry.key)
-                                    .monospace()
-                                    .strong()
-                                    .size(TEXT_MONO),
-                            );
-                            let reveal_id = format!("{}:{}", project.id, entry.key);
-                            let revealed = app.revealed_env_keys.contains(&reveal_id);
-                            let display = if entry.is_secret && !revealed {
-                                &entry.masked_value
-                            } else {
-                                &entry.raw_value
-                            };
-                            ui.label(
-                                RichText::new(display)
-                                    .monospace()
-                                    .size(TEXT_MONO)
-                                    .color(p.text_secondary),
-                            );
-                            if entry.is_secret {
-                                if ui
-                                    .small_button(if revealed { "Hide" } else { "Reveal" })
-                                    .clicked()
-                                {
-                                    if revealed {
-                                        app.revealed_env_keys.remove(&reveal_id);
-                                    } else {
-                                        app.revealed_env_keys.insert(reveal_id);
-                                    }
+                        egui::Grid::new(("env_grid_ds", &project.id))
+                            .striped(true)
+                            .num_columns(3)
+                            .spacing([16.0, 6.0])
+                            .show(ui, |ui| {
+                                for hdr in ["Key", "Value", "Action"] {
+                                    ui.label(
+                                        RichText::new(hdr)
+                                            .strong()
+                                            .size(TEXT_CAPTION)
+                                            .color(p.text_muted),
+                                    );
                                 }
-                            } else {
-                                ui.label("");
-                            }
-                            ui.end_row();
-                        }
+                                ui.end_row();
+                                for entry in &entries {
+                                    ui.label(
+                                        RichText::new(&entry.key)
+                                            .monospace()
+                                            .strong()
+                                            .size(TEXT_MONO),
+                                    );
+                                    let reveal_id = format!("{}:{}", project.id, entry.key);
+                                    let revealed = app.revealed_env_keys.contains(&reveal_id);
+                                    let display = if entry.is_secret && !revealed {
+                                        &entry.masked_value
+                                    } else {
+                                        &entry.raw_value
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(display)
+                                                .monospace()
+                                                .size(TEXT_MONO)
+                                                .color(p.text_secondary),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(display);
+                                    if entry.is_secret {
+                                        if compact_button(
+                                            ui,
+                                            if revealed { "Hide" } else { "Reveal" },
+                                        )
+                                        .clicked()
+                                        {
+                                            if revealed {
+                                                app.revealed_env_keys.remove(&reveal_id);
+                                            } else {
+                                                app.revealed_env_keys.insert(reveal_id);
+                                            }
+                                        }
+                                    } else {
+                                        ui.label(
+                                            RichText::new("—").size(TEXT_META).color(p.text_muted),
+                                        );
+                                    }
+                                    ui.end_row();
+                                }
+                            });
                     });
             }
         });
     }
 }
 
-fn draw_qr_matrix(ui: &mut Ui, payload: &str) {
-    if let Ok(qr) = devpanel_core::lan::QrMatrix::generate(payload) {
-        let module_px = (128.0 / qr.size as f32).clamp(2.5, 5.5);
-        let quiet = 3;
-        let total_px = (qr.size + quiet * 2) as f32 * module_px;
-        let (rect, _) =
-            ui.allocate_exact_size(egui::vec2(total_px, total_px), egui::Sense::hover());
-        ui.painter().rect_filled(rect, 8.0, egui::Color32::WHITE);
-        for y in 0..qr.size {
-            for x in 0..qr.size {
-                if qr.is_dark(x, y) {
-                    let cell = egui::Rect::from_min_size(
-                        rect.min
-                            + egui::vec2(
-                                (x + quiet) as f32 * module_px,
-                                (y + quiet) as f32 * module_px,
-                            ),
-                        egui::vec2(module_px, module_px),
-                    );
-                    ui.painter().rect_filled(cell, 0.0, egui::Color32::BLACK);
+fn draw_qr_matrix(ui: &mut Ui, p: &Palette, payload: &str) {
+    match devpanel_core::lan::QrMatrix::generate(payload) {
+        Ok(qr) => {
+            let module_px = (128.0 / qr.size as f32).clamp(2.5, 5.5);
+            let quiet = 3;
+            let total_px = (qr.size + quiet * 2) as f32 * module_px;
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(total_px, total_px), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 8.0, egui::Color32::WHITE);
+            ui.painter().rect_stroke(
+                rect,
+                8.0,
+                egui::Stroke::new(1.0, p.border_strong),
+                egui::StrokeKind::Inside,
+            );
+            for y in 0..qr.size {
+                for x in 0..qr.size {
+                    if qr.is_dark(x, y) {
+                        let cell = egui::Rect::from_min_size(
+                            rect.min
+                                + egui::vec2(
+                                    (x + quiet) as f32 * module_px,
+                                    (y + quiet) as f32 * module_px,
+                                ),
+                            egui::vec2(module_px, module_px),
+                        );
+                        ui.painter().rect_filled(cell, 0.0, egui::Color32::BLACK);
+                    }
                 }
             }
+        }
+        Err(_) => {
+            ui.label(
+                RichText::new("QR unavailable")
+                    .size(TEXT_CAPTION)
+                    .color(p.text_muted),
+            );
         }
     }
 }
@@ -1276,7 +1449,7 @@ fn render_stack_workbench_card(
 
         if needs_upgrade {
             ui.add_space(SPACE_XS);
-            subtle_panel(p).show(ui, |ui| {
+            tinted_banner(p.warn).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     draw_icon(ui, Icon::Info, 14.0, p.warn);
                     let detail = if !missing_actions.is_empty() {
@@ -1321,21 +1494,21 @@ fn render_stack_workbench_card(
         }
 
         ui.add_space(SPACE_SM);
-        ui.horizontal_top(|ui| {
-            if let Some(ref url) = active_url {
-                draw_qr_matrix(ui, url);
-                ui.add_space(SPACE_MD);
-            }
+        let draw_details = |ui: &mut Ui, app: &mut DevPanelApp| {
             ui.vertical(|ui| {
                 if let Some(ref url) = active_url {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(url)
-                                .monospace()
-                                .strong()
-                                .size(TEXT_BODY)
-                                .color(p.text_primary),
-                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(url)
+                                    .monospace()
+                                    .strong()
+                                    .size(TEXT_BODY)
+                                    .color(p.text_primary),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(url);
                         if lan_active {
                             status_badge(ui, Icon::QrCode, "LAN Exposed", p.ok);
                         } else if live_urls.network_url.is_some() || live_urls.local_url.is_some() {
@@ -1472,7 +1645,22 @@ fn render_stack_workbench_card(
                     }
                 });
             });
-        });
+        };
+        if ui.available_width() < 560.0 {
+            if let Some(ref url) = active_url {
+                draw_qr_matrix(ui, p, url);
+                ui.add_space(SPACE_SM);
+            }
+            draw_details(ui, app);
+        } else {
+            ui.horizontal_top(|ui| {
+                if let Some(ref url) = active_url {
+                    draw_qr_matrix(ui, p, url);
+                    ui.add_space(SPACE_MD);
+                }
+                draw_details(ui, app);
+            });
+        }
     });
 }
 
@@ -1609,7 +1797,7 @@ fn render_expo_dev_card(
 
         if needs_upgrade {
             ui.add_space(SPACE_XS);
-            subtle_panel(p).show(ui, |ui| {
+            tinted_banner(p.warn).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     draw_icon(ui, Icon::Info, 14.0, p.warn);
                     ui.label(
@@ -1632,13 +1820,8 @@ fn render_expo_dev_card(
         }
 
         ui.add_space(SPACE_SM);
-        ui.horizontal_top(|ui| {
-            // Left: Crisp vector QR code rendered on white quiet zone
-            draw_qr_matrix(ui, &active_qr_url);
-
-            ui.add_space(SPACE_MD);
-
-            // Right: URL mode, scan instructions, and one-click mobile controls
+        let copy_key = format!("expo_qr_copy_{}", project.id);
+        let draw_expo_details = |ui: &mut Ui, app: &mut DevPanelApp| {
             ui.vertical(|ui| {
                 ui.horizontal_wrapped(|ui| {
                     segmented_tabs(
@@ -1657,13 +1840,17 @@ fn render_expo_dev_card(
                     }
                 });
                 ui.add_space(SPACE_XS);
-                ui.label(
-                    RichText::new(&active_qr_url)
-                        .monospace()
-                        .strong()
-                        .size(TEXT_BODY)
-                        .color(p.text_primary),
-                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&active_qr_url)
+                            .monospace()
+                            .strong()
+                            .size(TEXT_BODY)
+                            .color(p.text_primary),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&active_qr_url);
                 let hint = if is_loopback_qr && !app.expo_qr_show_http {
                     "Showing localhost URL — click 'Expose LAN QR' below so a physical phone can connect."
                 } else if info.is_expo {
@@ -1690,7 +1877,7 @@ fn render_expo_dev_card(
                 }
                 ui.add_space(SPACE_SM);
                 ui.horizontal_wrapped(|ui| {
-                    let c_lbl = if app.is_recently_copied("expo_qr_copy") {
+                    let c_lbl = if app.is_recently_copied(&copy_key) {
                         "Copied!"
                     } else {
                         "Copy URL"
@@ -1698,7 +1885,7 @@ fn render_expo_dev_card(
                     if secondary_button(ui, p, Some(Icon::Copy), c_lbl).clicked() {
                         app.copy_with_feedback(
                             ui.ctx(),
-                            "expo_qr_copy",
+                            &copy_key,
                             active_qr_url.clone(),
                             "Copied Expo/Metro URL.",
                         );
@@ -1785,6 +1972,9 @@ fn render_expo_dev_card(
                     }
                     if let Some(ref svc) = metro_svc {
                         if secondary_button(ui, p, Some(Icon::Logs), "Metro Logs").clicked() {
+                            if app.drawer_service_id.as_deref() != Some(svc.id.as_str()) {
+                                app.drawer_logs.clear();
+                            }
                             app.drawer_open = true;
                             app.drawer_tab = DrawerTab::ServiceLogs;
                             app.drawer_service_id = Some(svc.id.clone());
@@ -1813,7 +2003,18 @@ fn render_expo_dev_card(
                     }
                 });
             });
-        });
+        };
+        if ui.available_width() < 560.0 {
+            draw_qr_matrix(ui, p, &active_qr_url);
+            ui.add_space(SPACE_SM);
+            draw_expo_details(ui, app);
+        } else {
+            ui.horizontal_top(|ui| {
+                draw_qr_matrix(ui, p, &active_qr_url);
+                ui.add_space(SPACE_MD);
+                draw_expo_details(ui, app);
+            });
+        }
     });
 }
 
@@ -1830,208 +2031,236 @@ pub fn render_service_row(
     let unapproved = !svc.approval.approved;
 
     let row_card = card(p).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(&svc.name)
-                            .size(TEXT_SECTION)
-                            .strong()
-                            .color(p.text_primary),
-                    );
-                    status_badge(ui, badge_icon, badge_label, badge_color);
-                    if let Some(ref stack) = svc.stack {
-                        status_badge(ui, Icon::Layers, stack.display_name(), p.accent);
-                    }
-                    if let Some(port) = svc.port {
-                        if let Some(active) = st.active_port
-                            && active != port
-                        {
-                            status_badge(
-                                ui,
-                                Icon::Ports,
-                                &format!("Auto :{active} (was :{port})"),
-                                p.warn,
-                            );
-                        } else {
-                            status_badge(ui, Icon::Ports, &format!(":{port}"), p.info);
-                        }
-                    } else if let Some(active) = st.active_port {
-                        status_badge(ui, Icon::Ports, &format!(":{active}"), p.info);
-                    }
-                    if st.lan_active {
-                        status_badge(ui, Icon::QrCode, "LAN Exposed", p.warn);
-                    }
-                    if let Some(healthy) = st.probe_healthy {
+        let render_info = |ui: &mut Ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(&svc.name)
+                        .size(TEXT_SECTION)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                status_badge(ui, badge_icon, badge_label, badge_color);
+                if let Some(ref stack) = svc.stack {
+                    status_badge(ui, Icon::Layers, stack.display_name(), p.accent);
+                }
+                if let Some(port) = svc.port {
+                    if let Some(active) = st.active_port
+                        && active != port
+                    {
                         status_badge(
                             ui,
-                            if healthy { Icon::Check } else { Icon::Alert },
-                            if healthy { "Healthy" } else { "Probe Failing" },
-                            if healthy { p.ok } else { p.err },
+                            Icon::Ports,
+                            &format!("Auto :{active} (was :{port})"),
+                            p.warn,
                         );
+                    } else {
+                        status_badge(ui, Icon::Ports, &format!(":{port}"), p.info);
                     }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(svc.display_command())
-                                .monospace()
-                                .size(TEXT_META)
-                                .color(p.text_secondary),
-                        )
-                        .truncate(),
+                } else if let Some(active) = st.active_port {
+                    status_badge(ui, Icon::Ports, &format!(":{active}"), p.info);
+                }
+                if st.lan_active {
+                    status_badge(ui, Icon::QrCode, "LAN Exposed", p.warn);
+                }
+                if let Some(healthy) = st.probe_healthy {
+                    status_badge(
+                        ui,
+                        if healthy { Icon::Check } else { Icon::Alert },
+                        if healthy { "Healthy" } else { "Probe Failing" },
+                        if healthy { p.ok } else { p.err },
                     );
-                    if let Some(started) = st.started_at
-                        && st.lifecycle.is_active()
-                    {
-                        ui.label(
-                            RichText::new(format!("· up {}", format_duration(started)))
-                                .size(TEXT_META)
-                                .color(p.text_muted),
-                        );
-                    }
-                    if let Some(ident) = st.identity {
-                        ui.label(
-                            RichText::new(format!(
-                                "· PID {} · CPU {:.1}% · {}",
-                                ident.pid,
-                                st.cpu_percent,
-                                format_bytes(st.rss_bytes)
-                            ))
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let cmd_disp = svc.display_command();
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&cmd_disp)
+                            .monospace()
+                            .size(TEXT_META)
+                            .color(p.text_secondary),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(cmd_disp);
+                if let Some(started) = st.started_at
+                    && st.lifecycle.is_active()
+                {
+                    ui.label(
+                        RichText::new(format!("· up {}", format_duration(started)))
                             .size(TEXT_META)
                             .color(p.text_muted),
-                        );
+                    );
+                }
+                if let Some(ident) = st.identity {
+                    ui.label(
+                        RichText::new(format!(
+                            "· PID {} · CPU {:.1}% · {}",
+                            ident.pid,
+                            st.cpu_percent,
+                            format_bytes(st.rss_bytes)
+                        ))
+                        .size(TEXT_META)
+                        .color(p.text_muted),
+                    );
+                }
+            });
+        };
+        let render_actions = |ui: &mut Ui, app: &mut DevPanelApp| {
+            if st.lifecycle.is_active() {
+                if danger_button(ui, p, Some(Icon::Stop), "Stop").clicked() {
+                    let _ = app.engine.send(EngineCommand::StopService {
+                        service_id: svc.id.clone(),
+                    });
+                }
+                if icon_button(ui, p, Icon::Restart, "Restart service", None).clicked() {
+                    let _ = app.engine.send(EngineCommand::RestartService {
+                        service_id: svc.id.clone(),
+                    });
+                }
+            } else if unapproved {
+                if secondary_button(ui, p, Some(Icon::Shield), "Review & Approve").clicked() {
+                    let _ = app.engine.send(EngineCommand::ApproveService {
+                        service_id: svc.id.clone(),
+                    });
+                }
+            } else if primary_button(ui, p, Some(Icon::Play), "Start").clicked() {
+                let _ = app.engine.send(EngineCommand::StartService {
+                    service_id: svc.id.clone(),
+                });
+            }
+            if let Some(url) = st
+                .active_url
+                .clone()
+                .or_else(|| st.active_port.map(|p| format!("http://127.0.0.1:{p}")))
+                .or_else(|| svc.browser_url())
+                && icon_button(ui, p, Icon::ExternalLink, &format!("Open {url}"), Some(p.info))
+                    .clicked()
+                && let Err(e) = devpanel_core::macos_native::open_url(&url)
+            {
+                app.push_toast(e.to_string(), true);
+            }
+            if let Some(port) = st.active_port.or(svc.port) {
+                if st.lan_active {
+                    if secondary_button(ui, p, Some(Icon::Shield), "Restore Local").clicked() {
+                        let _ = app.engine.send(EngineCommand::RestoreLocalhostForService {
+                            service_id: svc.id.clone(),
+                        });
                     }
+                } else if icon_button(
+                    ui,
+                    p,
+                    Icon::QrCode,
+                    "Preview on phone via LAN QR (confirmation required)",
+                    None,
+                )
+                .clicked()
+                {
+                    app.lan_modal = Some(LanConfirmState {
+                        service_id: svc.id.clone(),
+                        service_name: svc.name.clone(),
+                        port,
+                        lan_ip: snap
+                            .lan_ip
+                            .clone()
+                            .unwrap_or_else(|| "unavailable".into()),
+                        active_plan: None,
+                        qr: None,
+                    });
+                }
+            }
+            if icon_button(ui, p, Icon::Logs, "View service logs", None).clicked() {
+                if app.drawer_service_id.as_deref() != Some(svc.id.as_str()) {
+                    app.drawer_logs.clear();
+                }
+                app.drawer_open = true;
+                app.drawer_tab = DrawerTab::ServiceLogs;
+                app.drawer_service_id = Some(svc.id.clone());
+            }
+            if icon_button(ui, p, Icon::Edit, "Edit service", None).clicked() {
+                let env_text = svc
+                    .env
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let (probe_kind, probe_target) = match &svc.readiness_probe {
+                    Some(ReadinessProbe::Tcp { host, port, .. }) => {
+                        (ProbeKindChoice::Tcp, format!("{host}:{port}"))
+                    }
+                    Some(ReadinessProbe::Http { url, .. }) => {
+                        (ProbeKindChoice::Http, url.clone())
+                    }
+                    None => (ProbeKindChoice::None, String::new()),
+                };
+                let args_text = svc
+                    .args
+                    .iter()
+                    .map(|a| {
+                        if a.contains(' ') || a.contains('\t') {
+                            format!("'{}'", a.replace('\'', "'\\''"))
+                        } else {
+                            a.clone()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                app.service_editor = Some(ServiceEditorState {
+                    is_new: false,
+                    project_id: project.id.clone(),
+                    service_id: svc.id.clone(),
+                    name: svc.name.clone(),
+                    command: svc.command.clone(),
+                    args_text,
+                    use_shell: svc.use_shell,
+                    cwd: svc.cwd.to_string_lossy().into_owned(),
+                    port_text: svc.port.map(|v| v.to_string()).unwrap_or_default(),
+                    url: svc.url.clone().unwrap_or_default(),
+                    env_text,
+                    env_file: svc
+                        .env_file
+                        .as_ref()
+                        .map(|f| f.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    depends_on: svc.depends_on.iter().cloned().collect(),
+                    probe_kind,
+                    probe_target,
+                    restart_policy: svc.restart_policy.unwrap_or(RestartPolicy::Disabled),
+                    approve_on_save: false,
+                    source: svc.source,
+                });
+            }
+            if icon_button(ui, p, Icon::Trash, "Delete service", Some(p.err)).clicked() {
+                app.confirm_delete = Some(ConfirmDelete::Service {
+                    project_id: project.id.clone(),
+                    service_id: svc.id.clone(),
+                    name: svc.name.clone(),
+                });
+            }
+        };
+
+        if ui.available_width() >= 760.0 {
+            ui.horizontal(|ui| {
+                let max_left = (ui.available_width() - 320.0).max(200.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(max_left, 0.0),
+                    Layout::top_down(Align::Min),
+                    render_info,
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.horizontal_wrapped(|ui| render_actions(ui, app));
                 });
             });
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon_button(ui, p, Icon::Trash, "Delete service", Some(p.err)).clicked() {
-                    app.confirm_delete = Some(ConfirmDelete::Service {
-                        project_id: project.id.clone(),
-                        service_id: svc.id.clone(),
-                        name: svc.name.clone(),
-                    });
-                }
-                if icon_button(ui, p, Icon::Edit, "Edit service", None).clicked() {
-                    let env_text = svc
-                        .env
-                        .iter()
-                        .map(|(k, v)| format!("{k}={v}"))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let (probe_kind, probe_target) = match &svc.readiness_probe {
-                        Some(ReadinessProbe::Tcp { host, port, .. }) => {
-                            (ProbeKindChoice::Tcp, format!("{host}:{port}"))
-                        }
-                        Some(ReadinessProbe::Http { url, .. }) => {
-                            (ProbeKindChoice::Http, url.clone())
-                        }
-                        None => (ProbeKindChoice::None, String::new()),
-                    };
-                    app.service_editor = Some(ServiceEditorState {
-                        is_new: false,
-                        project_id: project.id.clone(),
-                        service_id: svc.id.clone(),
-                        name: svc.name.clone(),
-                        command: svc.command.clone(),
-                        args_text: svc.args.join(" "),
-                        use_shell: svc.use_shell,
-                        cwd: svc.cwd.to_string_lossy().into_owned(),
-                        port_text: svc.port.map(|v| v.to_string()).unwrap_or_default(),
-                        url: svc.url.clone().unwrap_or_default(),
-                        env_text,
-                        env_file: svc
-                            .env_file
-                            .as_ref()
-                            .map(|f| f.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
-                        depends_on: svc.depends_on.iter().cloned().collect(),
-                        probe_kind,
-                        probe_target,
-                        restart_policy: svc.restart_policy.unwrap_or(RestartPolicy::Disabled),
-                        // Never silently re-approve edits to an existing service command.
-                        approve_on_save: false,
-                        source: svc.source,
-                    });
-                }
-                if icon_button(ui, p, Icon::Logs, "View service logs", None).clicked() {
-                    if app.drawer_service_id.as_deref() != Some(svc.id.as_str()) {
-                        app.drawer_logs.clear();
-                    }
-                    app.drawer_open = true;
-                    app.drawer_tab = DrawerTab::ServiceLogs;
-                    app.drawer_service_id = Some(svc.id.clone());
-                }
-                if let Some(port) = st.active_port.or(svc.port) {
-                    if st.lan_active {
-                        if secondary_button(ui, p, Some(Icon::Shield), "Restore Local").clicked() {
-                            let _ = app.engine.send(EngineCommand::RestoreLocalhostForService {
-                                service_id: svc.id.clone(),
-                            });
-                        }
-                    } else if icon_button(
-                        ui,
-                        p,
-                        Icon::QrCode,
-                        "Preview on phone via LAN QR (confirmation required)",
-                        None,
-                    )
-                    .clicked()
-                    {
-                        app.lan_modal = Some(LanConfirmState {
-                            service_id: svc.id.clone(),
-                            service_name: svc.name.clone(),
-                            port,
-                            lan_ip: snap
-                                .lan_ip
-                                .clone()
-                                .unwrap_or_else(|| "unavailable".into()),
-                            active_plan: None,
-                            qr: None,
-                        });
-                    }
-                }
-                if let Some(url) = st
-                    .active_url
-                    .clone()
-                    .or_else(|| st.active_port.map(|p| format!("http://127.0.0.1:{p}")))
-                    .or_else(|| svc.browser_url())
-                    && icon_button(ui, p, Icon::ExternalLink, &format!("Open {url}"), Some(p.info))
-                        .clicked()
-                    && let Err(e) = devpanel_core::macos_native::open_url(&url)
-                {
-                    app.push_toast(e.to_string(), true);
-                }
-                if st.lifecycle.is_active() {
-                    if icon_button(ui, p, Icon::Restart, "Restart service", None).clicked() {
-                        let _ = app.engine.send(EngineCommand::RestartService {
-                            service_id: svc.id.clone(),
-                        });
-                    }
-                    if danger_button(ui, p, Some(Icon::Stop), "Stop").clicked() {
-                        let _ = app.engine.send(EngineCommand::StopService {
-                            service_id: svc.id.clone(),
-                        });
-                    }
-                } else if unapproved {
-                    if secondary_button(ui, p, Some(Icon::Shield), "Review & Approve").clicked() {
-                        let _ = app.engine.send(EngineCommand::ApproveService {
-                            service_id: svc.id.clone(),
-                        });
-                    }
-                } else if primary_button(ui, p, Some(Icon::Play), "Start").clicked() {
-                    let _ = app.engine.send(EngineCommand::StartService {
-                        service_id: svc.id.clone(),
-                    });
-                }
-            });
-        });
+        } else {
+            render_info(ui);
+            ui.add_space(SPACE_XS);
+            ui.horizontal_wrapped(|ui| render_actions(ui, app));
+        }
 
         if unapproved {
             ui.add_space(SPACE_XS);
-            subtle_panel(p).show(ui, |ui| {
-                ui.horizontal(|ui| {
+            tinted_banner(p.warn).show(ui, |ui| {
+                ui.horizontal_top(|ui| {
                     draw_icon(ui, Icon::Shield, 14.0, p.warn);
                     ui.label(
                         RichText::new(
@@ -2132,7 +2361,7 @@ pub fn render_service_row(
 
 fn render_projects_discover(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
     card(p).show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             draw_icon(ui, Icon::Shield, 18.0, p.info);
             section_header(
                 ui,
@@ -2149,7 +2378,7 @@ fn render_projects_discover(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
             ui.checkbox(&mut app.history_filter_verified_only, "Verified projects only");
         });
         ui.add_space(SPACE_SM);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let scan_lbl = if app.history_report.is_some() {
                 "Re-scan Shell History"
             } else {
@@ -2187,10 +2416,17 @@ fn render_projects_discover(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
     }
 
     if let Some(report) = app.history_report.clone() {
+        let filtered: Vec<_> = report
+            .projects
+            .iter()
+            .filter(|d| {
+                !app.history_filter_verified_only || d.confidence == ConfidenceClass::Verified
+            })
+            .collect();
         section_header(
             ui,
             p,
-            &format!("History Candidates ({})", report.projects.len()),
+            &format!("History Candidates ({})", filtered.len()),
             Some(&format!(
                 "Parsed {} entries · {} blocked · {} redacted",
                 report.total_entries_parsed,
@@ -2199,11 +2435,20 @@ fn render_projects_discover(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
             )),
         );
         ui.add_space(SPACE_XS);
-        for disc in &report.projects {
-            if app.history_filter_verified_only && disc.confidence != ConfidenceClass::Verified {
-                continue;
+        if filtered.is_empty() {
+            empty_state(
+                ui,
+                p,
+                Icon::Search,
+                "No matching history candidates",
+                "Try disabling 'Verified projects only' or scanning a workspace folder directly.",
+                p.text_muted,
+                |_| {},
+            );
+        } else {
+            for disc in filtered {
+                render_discovered_item(app, ui, p, disc);
             }
-            render_discovered_item(app, ui, p, disc);
         }
     }
 
@@ -2230,32 +2475,61 @@ fn render_discovered_item(
     disc: &devpanel_core::history::DiscoveredProject,
 ) {
     card(p).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&disc.name).strong().size(TEXT_SECTION));
-                    let verified = disc.confidence == ConfidenceClass::Verified;
-                    status_badge(
-                        ui,
-                        if verified { Icon::Check } else { Icon::Alert },
-                        if verified { "Verified" } else { "Uncertain" },
-                        if verified { p.ok } else { p.warn },
-                    );
-                    if disc.already_added {
-                        status_badge(ui, Icon::Info, "Already Added", p.text_muted);
-                    }
-                });
-                ui.label(
-                    RichText::new(format!("{} · {}", disc.path.display(), disc.marker_summary))
+        let render_disc_info = |ui: &mut Ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(&disc.name).strong().size(TEXT_SECTION));
+                let verified = disc.confidence == ConfidenceClass::Verified;
+                status_badge(
+                    ui,
+                    if verified { Icon::Check } else { Icon::Alert },
+                    if verified { "Verified" } else { "Uncertain" },
+                    if verified { p.ok } else { p.warn },
+                );
+                if disc.already_added {
+                    status_badge(ui, Icon::Info, "Already Added", p.text_muted);
+                }
+            });
+            let meta = format!("{} · {}", disc.path.display(), disc.marker_summary);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&meta)
                         .monospace()
                         .size(TEXT_CAPTION)
                         .color(p.text_muted),
+                )
+                .truncate(),
+            )
+            .on_hover_text(meta);
+        };
+        if ui.available_width() >= 540.0 {
+            ui.horizontal(|ui| {
+                let max_left = (ui.available_width() - 120.0).max(180.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(max_left, 0.0),
+                    Layout::top_down(Align::Min),
+                    render_disc_info,
                 );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !disc.already_added
+                        && primary_button(ui, p, Some(Icon::Plus), "Import").clicked()
+                    {
+                        let selected: Vec<String> = app
+                            .selected_history_cmds
+                            .get(&disc.id)
+                            .map(|s| s.iter().cloned().collect())
+                            .unwrap_or_default();
+                        let _ = app.engine.send(EngineCommand::ImportDiscovered {
+                            project: disc.clone(),
+                            selected_command_ids: selected,
+                        });
+                    }
+                });
             });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !disc.already_added
-                    && primary_button(ui, p, Some(Icon::Plus), "Import").clicked()
-                {
+        } else {
+            render_disc_info(ui);
+            if !disc.already_added {
+                ui.add_space(SPACE_XS);
+                if primary_button(ui, p, Some(Icon::Plus), "Import").clicked() {
                     let selected: Vec<String> = app
                         .selected_history_cmds
                         .get(&disc.id)
@@ -2266,8 +2540,8 @@ fn render_discovered_item(
                         selected_command_ids: selected,
                     });
                 }
-            });
-        });
+            }
+        }
 
         if !disc.suggested_commands.is_empty() {
             ui.add_space(SPACE_XS);
@@ -2279,22 +2553,40 @@ fn render_discovered_item(
                 ui.horizontal(|ui| {
                     if cmd.blocked {
                         status_badge(ui, Icon::Alert, "Blocked", p.err);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&cmd.redacted_command)
+                                    .monospace()
+                                    .size(TEXT_META)
+                                    .color(p.err),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&cmd.redacted_command);
                     } else {
                         let mut checked = entry.contains(&cmd.id);
-                        if ui.checkbox(&mut checked, "").changed() {
+                        if ui
+                            .checkbox(&mut checked, "")
+                            .on_hover_text(&cmd.redacted_command)
+                            .changed()
+                        {
                             if checked {
                                 entry.insert(cmd.id.clone());
                             } else {
                                 entry.remove(&cmd.id);
                             }
                         }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&cmd.redacted_command)
+                                    .monospace()
+                                    .size(TEXT_META)
+                                    .color(p.text_secondary),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&cmd.redacted_command);
                     }
-                    ui.label(
-                        RichText::new(&cmd.redacted_command)
-                            .monospace()
-                            .size(TEXT_META)
-                            .color(if cmd.blocked { p.err } else { p.text_secondary }),
-                    );
                 });
             }
         }

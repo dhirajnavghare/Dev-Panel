@@ -30,6 +30,9 @@ pub enum AppMenuAction {
     ViewLiveLogs,
     ViewHealthDoctor,
     ToggleDrawer,
+    ToggleSidebar,
+    ShowWindow,
+    CloseWindow,
     StartAll,
     StopAll,
     RefreshAll,
@@ -102,9 +105,15 @@ impl AppMenuBar {
                 Some(Accelerator::new(Modifiers::META, Code::KeyK)),
             ),
             // No accelerator here so Carbon global Option+Space never double-triggers.
-            &MenuItem::with_id("app:launcher", "Quick Launcher (⌥Space)", true, None),
+            &MenuItem::with_id("app:launcher", "Quick Launcher…", true, None),
             &PredefinedMenuItem::separator(),
             &MenuItem::with_id("app:new_file_tab", "New File Explorer Tab", true, None),
+            &MenuItem::with_id(
+                "app:close_window",
+                "Close Window",
+                true,
+                Some(Accelerator::new(Modifiers::META, Code::KeyW)),
+            ),
         ]);
 
         // --- Edit (native responder chain for Cut/Copy/Paste/Select All/Undo/Redo) ---
@@ -195,6 +204,12 @@ impl AppMenuBar {
                 true,
                 Some(Accelerator::new(Modifiers::META, Code::KeyD)),
             ),
+            &MenuItem::with_id(
+                "app:toggle_sidebar",
+                "Toggle Sidebar",
+                true,
+                Some(Accelerator::new(Modifiers::META, Code::Backslash)),
+            ),
             &PredefinedMenuItem::fullscreen(None),
         ]);
 
@@ -215,6 +230,8 @@ impl AppMenuBar {
         // --- Window ---
         let win_sub = Submenu::new("Window", true);
         let _ = win_sub.append_items(&[
+            &MenuItem::with_id("app:show_window", "Show DevPanel", true, None),
+            &PredefinedMenuItem::separator(),
             &PredefinedMenuItem::minimize(None),
             &PredefinedMenuItem::zoom(None),
             &PredefinedMenuItem::separator(),
@@ -224,7 +241,7 @@ impl AppMenuBar {
         // --- Help ---
         let help_sub = Submenu::new("Help", true);
         let _ = help_sub.append_items(&[
-            &MenuItem::with_id("app:wizard", "Open Setup Wizard", true, None),
+            &MenuItem::with_id("app:wizard", "Open Setup Wizard…", true, None),
             &PredefinedMenuItem::separator(),
             &MenuItem::with_id("app:website", "Developer Website", true, None),
             &MenuItem::with_id("app:contact", "Contact Developer", true, None),
@@ -264,6 +281,9 @@ impl AppMenuBar {
             "app:view_logs" => AppMenuAction::ViewLiveLogs,
             "app:view_doctor" => AppMenuAction::ViewHealthDoctor,
             "app:toggle_drawer" => AppMenuAction::ToggleDrawer,
+            "app:toggle_sidebar" => AppMenuAction::ToggleSidebar,
+            "app:show_window" => AppMenuAction::ShowWindow,
+            "app:close_window" => AppMenuAction::CloseWindow,
             "app:start_all" => AppMenuAction::StartAll,
             "app:stop_all" => AppMenuAction::StopAll,
             "app:refresh" => AppMenuAction::RefreshAll,

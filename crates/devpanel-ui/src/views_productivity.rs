@@ -3,7 +3,7 @@
 
 use crate::app::{DevPanelApp, NavView};
 use crate::design_system::{
-    Icon, RADIUS_MD, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_BODY, TEXT_CAPTION, TEXT_META, TEXT_MONO,
+    Icon, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_BODY, TEXT_CAPTION, TEXT_META, TEXT_MONO,
     TEXT_SECTION, card, danger_button, draw_icon, empty_state, form_row, icon_button, kbd_chip,
     primary_button, search_field, secondary_button, section_header, status_badge, subtle_panel,
 };
@@ -471,24 +471,29 @@ pub fn render_quick_launcher(app: &mut DevPanelApp, ctx: &egui::Context, p: &Pal
         }
     });
 
+    if crate::design_system::modal_backdrop(ctx, p, "launcher_scrim", true) {
+        keep_open = false;
+    }
+    let vp_h = ctx.content_rect().height();
+    let launch_size =
+        crate::design_system::clamped_modal_size(ctx, egui::vec2(640.0, 440.0), 300.0, 260.0);
+    let top_y = if vp_h < 580.0 { 24.0 } else { 74.0 };
+    let list_max_h = (launch_size.y - 104.0).max(120.0);
+
     egui::Window::new("Quick Launcher")
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
-        .anchor(Align2::CENTER_TOP, egui::vec2(0.0, 82.0))
-        .fixed_size(egui::vec2(620.0, 440.0))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_TOP, egui::vec2(0.0, top_y))
+        .fixed_size(launch_size)
         .frame(
             egui::Frame::new()
                 .fill(p.bg_card)
                 .stroke(Stroke::new(1.0, p.border_strong))
-                .corner_radius(CornerRadius::same(RADIUS_MD + 3))
+                .corner_radius(CornerRadius::same(crate::design_system::RADIUS_LG))
                 .inner_margin(Margin::same(SPACE_MD as i8))
-                .shadow(egui::Shadow {
-                    offset: [0, 14],
-                    blur: 32,
-                    spread: 0,
-                    color: Color32::from_black_alpha(if p.dark { 140 } else { 48 }),
-                }),
+                .shadow(ctx.global_style().visuals.window_shadow),
         )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -497,16 +502,20 @@ pub fn render_quick_launcher(app: &mut DevPanelApp, ctx: &egui::Context, p: &Pal
                     egui::TextEdit::singleline(&mut app.launcher.query)
                         .hint_text("Search apps, projects, files, favorites, clipboard, processes…")
                         .frame(egui::Frame::NONE)
-                        .desired_width((ui.available_width() - 48.0).max(120.0)),
+                        .desired_width((ui.available_width() - 68.0).max(100.0)),
                 );
                 if ctx.memory(|m| m.focused().is_none()) {
                     te.request_focus();
+                }
+                if app.launcher.spotlight_rx.is_some() {
+                    ui.spinner();
                 }
                 kbd_chip(ui, p, "Esc");
             });
             ui.separator();
             egui::ScrollArea::vertical()
-                .max_height(336.0)
+                .id_salt("quick_launcher_scroll")
+                .max_height(list_max_h)
                 .show(ui, |ui| {
                     for (idx, h) in hits.iter().enumerate() {
                         let sel = idx == app.launcher.selected_idx;
@@ -526,26 +535,51 @@ pub fn render_quick_launcher(app: &mut DevPanelApp, ctx: &egui::Context, p: &Pal
                                         14.0,
                                         if sel { p.accent } else { p.text_muted },
                                     );
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 0.0;
-                                        ui.label(RichText::new(&h.title).size(TEXT_BODY).strong());
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&h.subtitle)
-                                                    .size(TEXT_CAPTION)
-                                                    .color(p.text_muted),
-                                            )
-                                            .truncate(),
-                                        );
-                                    });
+                                    let max_left = (ui.available_width() - 96.0).max(90.0);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(max_left, 0.0),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.y = 0.0;
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&h.title)
+                                                        .size(TEXT_BODY)
+                                                        .strong(),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&h.subtitle)
+                                                        .size(TEXT_CAPTION)
+                                                        .color(p.text_muted),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        status_badge(ui, Icon::Dot, h.category, p.text_muted);
+                                        ui.label(
+                                            RichText::new(h.category)
+                                                .size(TEXT_CAPTION)
+                                                .color(p.text_muted),
+                                        );
                                     });
                                 });
                             })
                             .response
-                            .interact(egui::Sense::click());
-                        if resp.hovered() {
+                            .interact(egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if sel
+                            && ctx.input(|i| {
+                                i.key_pressed(egui::Key::ArrowDown)
+                                    || i.key_pressed(egui::Key::ArrowUp)
+                            })
+                        {
+                            resp.scroll_to_me(Some(Align::Center));
+                        }
+                        if resp.hovered() && ctx.input(|i| i.pointer.delta().length_sq() > 0.0) {
                             app.launcher.selected_idx = idx;
                         }
                         if resp.clicked() {
@@ -563,7 +597,12 @@ pub fn render_quick_launcher(app: &mut DevPanelApp, ctx: &egui::Context, p: &Pal
                     if hits.is_empty() {
                         ui.add_space(40.0);
                         ui.vertical_centered(|ui| {
-                            ui.label(RichText::new("No matching results.").color(p.text_muted));
+                            ui.label(
+                                RichText::new(
+                                    "No matching results. Type 3+ chars to search files.",
+                                )
+                                .color(p.text_muted),
+                            );
                         });
                     }
                 });
@@ -578,7 +617,7 @@ pub fn render_quick_launcher(app: &mut DevPanelApp, ctx: &egui::Context, p: &Pal
                 kbd_chip(ui, p, "Enter");
                 ui.label(RichText::new("Open").size(TEXT_CAPTION).color(p.text_muted));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("Close").clicked() {
+                    if crate::design_system::compact_button(ui, "Close").clicked() {
                         keep_open = false;
                     }
                 });
@@ -643,33 +682,38 @@ pub fn render_quick_launcher(app: &mut DevPanelApp, ctx: &egui::Context, p: &Pal
 
 pub fn render_clipboard_manager(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
     card(p).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            section_header(
-                ui,
-                p,
-                "Clipboard History",
-                Some("In-memory by default. Password managers & probable secrets are excluded automatically."),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if danger_button(ui, p, Some(Icon::Trash), "Clear Unpinned").clicked() {
+        crate::design_system::header_with_actions(
+            ui,
+            p,
+            "Clipboard History",
+            Some("In-memory by default. Password managers & probable secrets are excluded automatically."),
+            540.0,
+            |ui| {
+                if secondary_button(ui, p, Some(Icon::Trash), "Clear Unpinned").clicked() {
                     app.clipboard_store.clear_unpinned();
                     save_clipboard_if_opted_in(app);
                 }
-                if secondary_button(ui, p, Some(Icon::Shield), "Clear All").clicked() {
+                if danger_button(ui, p, Some(Icon::Alert), "Clear All").clicked() {
                     app.clipboard_store.clear_all();
                     save_clipboard_if_opted_in(app);
                 }
-            });
-        });
+            },
+        );
         ui.add_space(SPACE_SM);
         ui.horizontal_wrapped(|ui| {
-            search_field(ui, p, &mut app.clipboard_ui.search, "Search clipboard & snippets…", 260.0);
+            search_field(
+                ui,
+                p,
+                &mut app.clipboard_ui.search,
+                "Search clipboard & snippets…",
+                260.0,
+            );
             let mut cats = vec!["All".to_string()];
             cats.extend(app.clipboard_store.categories());
             for cat in cats {
                 let active = (app.clipboard_ui.category.is_empty() && cat == "All")
                     || app.clipboard_ui.category == cat;
-                if ui.selectable_label(active, &cat).clicked() {
+                if crate::design_system::filter_chip(ui, p, active, &cat).clicked() {
                     app.clipboard_ui.category = cat;
                 }
             }
@@ -919,59 +963,118 @@ pub fn render_apps_manager(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
         .collect();
 
     for a in list {
+        let initial = a
+            .name
+            .chars()
+            .next()
+            .map(|c| c.to_ascii_uppercase().to_string())
+            .unwrap_or_else(|| "A".into());
         card(p).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&a.name).size(TEXT_SECTION).strong());
-                        if let Some(ref v) = a.version {
-                            status_badge(ui, Icon::Info, &format!("v{v}"), p.info);
-                        }
+            let render_app_info = |ui: &mut Ui| {
+                ui.horizontal(|ui| {
+                    let (ir, _) =
+                        ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        ir,
+                        CornerRadius::same(8),
                         if a.is_system_app {
-                            status_badge(ui, Icon::Shield, "macOS", p.text_muted);
-                        }
-                        if let Some(sz) = a.size_bytes {
-                            status_badge(ui, Icon::Cpu, &format_bytes(sz), p.ok);
-                        }
-                    });
-                    ui.label(
-                        RichText::new(format!(
+                            p.bg_elevated
+                        } else {
+                            p.accent_soft
+                        },
+                    );
+                    ui.painter().text(
+                        ir.center(),
+                        Align2::CENTER_CENTER,
+                        &initial,
+                        egui::FontId::proportional(15.0),
+                        if a.is_system_app {
+                            p.text_secondary
+                        } else {
+                            p.accent
+                        },
+                    );
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(&a.name).size(TEXT_SECTION).strong());
+                            if let Some(ref v) = a.version {
+                                status_badge(ui, Icon::Info, &format!("v{v}"), p.info);
+                            }
+                            if a.is_system_app {
+                                status_badge(ui, Icon::Shield, "macOS", p.text_muted);
+                            }
+                            if let Some(sz) = a.size_bytes {
+                                status_badge(ui, Icon::Cpu, &format_bytes(sz), p.ok);
+                            }
+                        });
+                        let meta = format!(
                             "{}  ·  {}",
                             a.bundle_id.as_deref().unwrap_or("no bundle id"),
                             a.path.display()
-                        ))
-                        .monospace()
-                        .size(TEXT_CAPTION)
-                        .color(p.text_muted),
-                    );
-                    if !a.associated_extensions.is_empty() {
-                        ui.label(
-                            RichText::new(format!("Files: {}", a.associated_extensions.join(", ")))
-                                .size(TEXT_CAPTION)
-                                .color(p.text_secondary),
                         );
-                    }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&meta)
+                                    .monospace()
+                                    .size(TEXT_CAPTION)
+                                    .color(p.text_muted),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(meta);
+                        if !a.associated_extensions.is_empty() {
+                            let exts = format!("Files: {}", a.associated_extensions.join(", "));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&exts)
+                                        .size(TEXT_CAPTION)
+                                        .color(p.text_secondary),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(exts);
+                        }
+                    });
                 });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if !a.is_system_app
-                        && danger_button(ui, p, Some(Icon::Trash), "Uninstall…").clicked()
-                    {
-                        let leftovers = find_app_leftovers(&a);
-                        app.apps_state.uninstall_modal = Some((a.clone(), leftovers, true));
-                    }
-                    if secondary_button(ui, p, Some(Icon::Cpu), "Size").clicked() {
-                        app.apps_state.compute_size(a.path.clone());
-                    }
-                    if icon_button(ui, p, Icon::Folder, "Open folder in Finder", None).clicked() {
-                        let _ = reveal_in_finder(&a.path);
-                    }
-                    if primary_button(ui, p, Some(Icon::Play), "Launch").clicked()
-                        && let Err(e) = launch_app(&a.path.to_string_lossy())
-                    {
-                        app.push_toast(e.to_string(), true);
-                    }
+            };
+            let render_app_btns = |ui: &mut Ui, app: &mut DevPanelApp| {
+                if primary_button(ui, p, Some(Icon::Play), "Launch").clicked()
+                    && let Err(e) = launch_app(&a.path.to_string_lossy())
+                {
+                    app.push_toast(e.to_string(), true);
+                }
+                if icon_button(ui, p, Icon::Folder, "Open folder in Finder", None).clicked()
+                    && let Err(e) = reveal_in_finder(&a.path)
+                {
+                    app.push_toast(e.to_string(), true);
+                }
+                if secondary_button(ui, p, Some(Icon::Cpu), "Size").clicked() {
+                    app.apps_state.compute_size(a.path.clone());
+                }
+                if !a.is_system_app
+                    && danger_button(ui, p, Some(Icon::Trash), "Uninstall…").clicked()
+                {
+                    let leftovers = find_app_leftovers(&a);
+                    app.apps_state.uninstall_modal = Some((a.clone(), leftovers, true));
+                }
+            };
+            if ui.available_width() >= 720.0 {
+                ui.horizontal(|ui| {
+                    let max_left = (ui.available_width() - 320.0).max(200.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(max_left, 0.0),
+                        Layout::top_down(Align::Min),
+                        render_app_info,
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.horizontal_wrapped(|ui| render_app_btns(ui, app));
+                    });
                 });
-            });
+            } else {
+                render_app_info(ui);
+                ui.add_space(SPACE_XS);
+                ui.horizontal_wrapped(|ui| render_app_btns(ui, app));
+            }
         });
         ui.add_space(SPACE_XS);
     }
@@ -982,10 +1085,20 @@ pub fn render_apps_manager(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
     {
         let mut keep = true;
         let mut close_now = false;
+        let modal_size = crate::design_system::clamped_modal_size(
+            ui.ctx(),
+            egui::vec2(580.0, 400.0),
+            300.0,
+            240.0,
+        );
+        let _ = crate::design_system::modal_backdrop(ui.ctx(), p, "uninstall_scrim", false);
         egui::Window::new(format!("Safe Uninstall — {}", target_app.name))
             .open(&mut keep)
             .collapsible(false)
-            .fixed_size(egui::vec2(560.0, 380.0))
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .fixed_size(modal_size)
             .show(ui.ctx(), |ui| {
                 subtle_panel(p).show(ui, |ui| {
                     ui.label(
@@ -1089,54 +1202,69 @@ pub fn render_workspaces(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
     let list = app.workspaces_state.config.workspaces.clone();
     for ws in list {
         card(p).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&ws.name).size(TEXT_SECTION).strong());
-                        if ws.is_template {
-                            status_badge(ui, Icon::Sparkle, "Template", p.accent);
-                        }
+            let render_ws_info = |ui: &mut Ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&ws.name).size(TEXT_SECTION).strong());
+                    if ws.is_template {
+                        status_badge(ui, Icon::Sparkle, "Template", p.accent);
+                    }
+                });
+                ui.label(
+                    RichText::new(&ws.description)
+                        .size(TEXT_META)
+                        .color(p.text_secondary),
+                );
+                let meta = format!(
+                    "Apps: {}  ·  URLs: {}",
+                    ws.apps.join(", "),
+                    ws.urls.join(", ")
+                );
+                ui.add(
+                    egui::Label::new(RichText::new(&meta).size(TEXT_CAPTION).color(p.text_muted))
+                        .truncate(),
+                )
+                .on_hover_text(meta);
+            };
+            let render_ws_btns = |ui: &mut Ui, app: &mut DevPanelApp| {
+                if primary_button(ui, p, Some(Icon::Play), "Launch Workspace").clicked() {
+                    let rep = launch_workspace(&ws);
+                    app.push_toast(
+                        format!(
+                            "Launched {} item(s) ({} skipped).",
+                            rep.launched.len(),
+                            rep.skipped_or_failed.len()
+                        ),
+                        !rep.skipped_or_failed.is_empty() && rep.launched.is_empty(),
+                    );
+                    app.workspaces_state.last_report = Some(rep);
+                }
+                if !ws.is_template
+                    && icon_button(ui, p, Icon::Trash, "Delete workspace", Some(p.err)).clicked()
+                {
+                    app.workspaces_state
+                        .config
+                        .workspaces
+                        .retain(|w| w.id != ws.id);
+                    save_workspaces(app);
+                }
+            };
+            if ui.available_width() >= 620.0 {
+                ui.horizontal(|ui| {
+                    let max_left = (ui.available_width() - 210.0).max(180.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(max_left, 0.0),
+                        Layout::top_down(Align::Min),
+                        render_ws_info,
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.horizontal_wrapped(|ui| render_ws_btns(ui, app));
                     });
-                    ui.label(
-                        RichText::new(&ws.description)
-                            .size(TEXT_META)
-                            .color(p.text_secondary),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "Apps: {}  ·  URLs: {}",
-                            ws.apps.join(", "),
-                            ws.urls.join(", ")
-                        ))
-                        .size(TEXT_CAPTION)
-                        .color(p.text_muted),
-                    );
                 });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if !ws.is_template
-                        && icon_button(ui, p, Icon::Trash, "Delete workspace", Some(p.err))
-                            .clicked()
-                    {
-                        app.workspaces_state
-                            .config
-                            .workspaces
-                            .retain(|w| w.id != ws.id);
-                        save_workspaces(app);
-                    }
-                    if primary_button(ui, p, Some(Icon::Play), "Launch Workspace").clicked() {
-                        let rep = launch_workspace(&ws);
-                        app.push_toast(
-                            format!(
-                                "Launched {} item(s) ({} skipped).",
-                                rep.launched.len(),
-                                rep.skipped_or_failed.len()
-                            ),
-                            !rep.skipped_or_failed.is_empty() && rep.launched.is_empty(),
-                        );
-                        app.workspaces_state.last_report = Some(rep);
-                    }
-                });
-            });
+            } else {
+                render_ws_info(ui);
+                ui.add_space(SPACE_XS);
+                ui.horizontal_wrapped(|ui| render_ws_btns(ui, app));
+            }
         });
         ui.add_space(SPACE_XS);
     }

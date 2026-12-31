@@ -103,32 +103,53 @@ impl TrayController {
         let _ = menu.append(&PredefinedMenuItem::separator());
 
         if !projects.is_empty() {
-            let start_all =
-                MenuItem::with_id("start_all", "Start All Approved Services", true, None);
-            let stop_all = MenuItem::with_id("stop_all", "Stop All Running Services", true, None);
+            let start_all = MenuItem::with_id(
+                "start_all",
+                "Start All Approved Services",
+                running_count < total_count,
+                None,
+            );
+            let stop_all = MenuItem::with_id(
+                "stop_all",
+                "Stop All Running Services",
+                running_count > 0,
+                None,
+            );
             actions.insert("start_all".into(), TrayAction::StartAll);
             actions.insert("stop_all".into(), TrayAction::StopAll);
             let _ = menu.append_items(&[&start_all, &stop_all]);
             let _ = menu.append(&PredefinedMenuItem::separator());
 
             for p in projects {
-                let sub = Submenu::new(&p.name, true);
+                let pname: String = if p.name.chars().count() > 30 {
+                    format!("{}…", p.name.chars().take(29).collect::<String>())
+                } else {
+                    p.name.clone()
+                };
+                let sub = Submenu::new(&pname, true);
                 for s in &p.services {
                     let st = statuses
                         .get(&s.id)
                         .map(|r| &r.lifecycle)
                         .unwrap_or(&ServiceLifecycle::Stopped);
                     let verb = if st.is_active() { "Stop" } else { "Start" };
-                    let dot = if *st == ServiceLifecycle::Running {
-                        "●"
-                    } else if st.is_active() {
-                        "◐"
+                    let dot = match st {
+                        ServiceLifecycle::Running => "●",
+                        ServiceLifecycle::Crashed
+                        | ServiceLifecycle::Failed
+                        | ServiceLifecycle::PortConflict
+                        | ServiceLifecycle::BlockedByDependency => "▲",
+                        _ if st.is_active() => "◐",
+                        _ => "○",
+                    };
+                    let sname: String = if s.name.chars().count() > 28 {
+                        format!("{}…", s.name.chars().take(27).collect::<String>())
                     } else {
-                        "○"
+                        s.name.clone()
                     };
                     let item_id = format!("svc:{}", s.id);
                     let item =
-                        MenuItem::with_id(&item_id, format!("{dot} {verb} {}", s.name), true, None);
+                        MenuItem::with_id(&item_id, format!("{dot} {verb} {sname}"), true, None);
                     actions.insert(item_id, TrayAction::ToggleService(s.id.clone()));
                     let _ = sub.append(&item);
                 }
@@ -143,9 +164,9 @@ impl TrayController {
 
         self.item_actions = actions;
         self.tray.set_menu(Some(Box::new(menu)));
-        let _ = self
-            .tray
-            .set_tooltip(Some(format!("DevPanel ({running_count} running)")));
+        let _ = self.tray.set_tooltip(Some(format!(
+            "DevPanel — {running_count}/{total_count} running"
+        )));
     }
 
     pub fn action_for_menu_id(&self, id: &str) -> Option<TrayAction> {
@@ -163,25 +184,34 @@ impl TrayController {
     }
 }
 
-/// Generates a crisp 32x32 monochrome template glyph (rounded dashboard panel icon)
-/// suitable for macOS light/dark menu bars.
+/// Generates a crisp 36x36 anti-aliased monochrome template glyph (rounded dashboard panel icon)
+/// suitable for macOS light/dark Retina menu bars.
 fn build_tray_icon() -> Option<Icon> {
-    let size = 32u32;
+    let size = 36u32;
     let mut rgba = vec![0u8; (size * size * 4) as usize];
+    let sdf_rrect = |px: f32, py: f32, l: f32, t: f32, w: f32, h: f32, r: f32| -> f32 {
+        let qx = (px - (l + w * 0.5)).abs() - (w * 0.5 - r);
+        let qy = (py - (t + h * 0.5)).abs() - (h * 0.5 - r);
+        (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r
+    };
     for y in 0..size {
         for x in 0..size {
-            let border = ((4..=27).contains(&x) && (5..=26).contains(&y))
-                && (x <= 6 || x >= 25 || y <= 7 || y >= 24);
-            // Inner split bar + dot simulating a DevPanel control window.
-            let divider = (11..=13).contains(&y) && (6..=25).contains(&x);
-            let bar1 = (16..=18).contains(&y) && (10..=21).contains(&x);
-            let bar2 = (20..=22).contains(&y) && (10..=17).contains(&x);
-            if border || divider || bar1 || bar2 {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            let outer = sdf_rrect(fx, fy, 4.0, 5.0, 28.0, 26.0, 5.5);
+            let inner = sdf_rrect(fx, fy, 6.8, 7.8, 22.4, 20.4, 3.2);
+            let ring_d = outer.max(-inner);
+            let divider_d = sdf_rrect(fx, fy, 6.8, 12.6, 22.4, 2.4, 0.5);
+            let bar1_d = sdf_rrect(fx, fy, 11.0, 18.0, 13.5, 2.6, 1.2);
+            let bar2_d = sdf_rrect(fx, fy, 11.0, 22.6, 9.5, 2.6, 1.2);
+            let d = ring_d.min(divider_d).min(bar1_d).min(bar2_d);
+            let a = (0.5 - d).clamp(0.0, 1.0);
+            if a > 0.0 {
                 let idx = ((y * size + x) * 4) as usize;
                 rgba[idx] = 255;
                 rgba[idx + 1] = 255;
                 rgba[idx + 2] = 255;
-                rgba[idx + 3] = 255;
+                rgba[idx + 3] = (a * 255.0).round() as u8;
             }
         }
     }

@@ -371,7 +371,7 @@ pub fn render_file_explorer(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                 egui::TextEdit::singleline(&mut app.explorer.path_input)
                     .font(egui::TextStyle::Monospace)
                     .hint_text("Absolute path (paste & press Enter)…")
-                    .desired_width((ui.available_width() - 190.0).max(120.0)),
+                    .desired_width((ui.available_width() - 148.0).clamp(110.0, 900.0)),
             );
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 let target = PathBuf::from(app.explorer.path_input.trim());
@@ -388,7 +388,7 @@ pub fn render_file_explorer(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
             if icon_button(
                 ui,
                 p,
-                Icon::Heart,
+                Icon::Star,
                 if is_fav {
                     "Remove favorite directory"
                 } else {
@@ -408,12 +408,12 @@ pub fn render_file_explorer(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
                     "Copied directory path.",
                 );
             }
-            if icon_button(ui, p, Icon::Logs, "Open Terminal here", None).clicked()
+            if icon_button(ui, p, Icon::Terminal, "Open Terminal here", None).clicked()
                 && let Err(e) = open_in_terminal(&cur)
             {
                 app.push_toast(e.to_string(), true);
             }
-            if icon_button(ui, p, Icon::Projects, "Reveal in Finder", None).clicked()
+            if icon_button(ui, p, Icon::Folder, "Reveal in Finder", None).clicked()
                 && let Err(e) = reveal_in_finder(&cur)
             {
                 app.push_toast(e.to_string(), true);
@@ -620,21 +620,17 @@ pub fn render_file_explorer(app: &mut DevPanelApp, ui: &mut Ui, p: &Palette) {
         return;
     }
 
-    // --- Main Listing (Single or Dual-Pane) ---
+    // --- Main Listing (Single or Responsive Dual-Pane: stacks vertically below 780pt) ---
     let entries = app.explorer.entries.clone();
     if app.explorer.dual_pane {
-        ui.columns(2, |cols| {
-            render_pane_list(
-                app,
-                &mut cols[0],
-                p,
-                &entries,
-                project_root.as_deref(),
-                false,
-            );
-            let sec_entries = app.explorer.secondary_entries.clone();
-            render_secondary_pane(app, &mut cols[1], p, &sec_entries);
-        });
+        let sec_entries = app.explorer.secondary_entries.clone();
+        crate::design_system::responsive_two_col(
+            ui,
+            780.0,
+            app,
+            |ui, app| render_pane_list(app, ui, p, &entries, project_root.as_deref(), false),
+            |ui, app| render_secondary_pane(app, ui, p, &sec_entries),
+        );
     } else {
         render_pane_list(app, ui, p, &entries, project_root.as_deref(), false);
     }
@@ -831,13 +827,19 @@ fn render_pane_list(
             });
         }
         ViewMode::List => {
+            let show_date = ui.available_width() >= 540.0;
+            let show_mode = ui.available_width() >= 420.0;
+            let list_h = (ui.available_height() - 40.0).clamp(220.0, 540.0);
             egui::ScrollArea::vertical()
-                .max_height(380.0)
+                .id_salt("explorer_list_scroll")
+                .max_height(list_h)
                 .show(ui, |ui| {
                     for entry in entries {
-                        let selected = app.explorer.tabs[app.explorer.active_tab]
-                            .selected
-                            .contains(&entry.path);
+                        let selected = app
+                            .explorer
+                            .tabs
+                            .get(app.explorer.active_tab)
+                            .is_some_and(|t| t.selected.contains(&entry.path));
                         let row_resp = ui
                             .horizontal(|ui| {
                                 let mut chk = selected;
@@ -854,8 +856,24 @@ fn render_pane_list(
                                     14.0,
                                     if entry.is_dir { p.info } else { p.text_muted },
                                 );
-                                let name_resp = ui.selectable_label(selected, &entry.name);
-                                if entry.is_symlink {
+                                let reserve = 76.0
+                                    + if show_mode { 76.0 } else { 0.0 }
+                                    + if show_date { 118.0 } else { 0.0 };
+                                let max_name_w = (ui.available_width() - reserve).max(90.0);
+                                let name_resp = ui
+                                    .allocate_ui_with_layout(
+                                        egui::vec2(max_name_w, 0.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Button::selectable(selected, &entry.name)
+                                                    .truncate(),
+                                            )
+                                            .on_hover_text(&entry.name)
+                                        },
+                                    )
+                                    .inner;
+                                if entry.is_symlink && show_mode {
                                     status_badge(ui, Icon::ExternalLink, "symlink", p.warn);
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -874,13 +892,15 @@ fn render_pane_list(
                                             .size(TEXT_CAPTION)
                                             .color(p.text_muted),
                                     );
-                                    ui.label(
-                                        RichText::new(&entry.mode_rwx)
-                                            .monospace()
-                                            .size(TEXT_CAPTION)
-                                            .color(p.text_muted),
-                                    );
-                                    if let Some(m) = entry.modified {
+                                    if show_mode {
+                                        ui.label(
+                                            RichText::new(&entry.mode_rwx)
+                                                .monospace()
+                                                .size(TEXT_CAPTION)
+                                                .color(p.text_muted),
+                                        );
+                                    }
+                                    if show_date && let Some(m) = entry.modified {
                                         ui.label(
                                             RichText::new(m.format("%Y-%m-%d %H:%M").to_string())
                                                 .size(TEXT_CAPTION)
