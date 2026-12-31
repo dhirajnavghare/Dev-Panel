@@ -1796,8 +1796,8 @@ pub fn search_field(ui: &mut Ui, p: &Palette, value: &mut String, hint: &str, wi
                         .frame(egui::Frame::NONE)
                         .desired_width(clamped_w),
                 );
-                ui.ctx()
-                    .data_mut(|d| d.insert_temp(focus_id, te.has_focus()));
+                let has_focus = te.has_focus();
+                ui.ctx().data_mut(|d| d.insert_temp(focus_id, has_focus));
                 if !value.is_empty() {
                     let (cr, cresp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
                     let cresp = cresp

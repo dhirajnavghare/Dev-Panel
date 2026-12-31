@@ -285,11 +285,8 @@ pub fn parse_compose_host_port(val: &serde_yaml_ng::Value) -> Option<u16> {
         let trimmed = s.split('/').next().unwrap_or(s);
         // Handle `${APP_PORT:-8080}:80` safely without splitting inside `${...}`.
         let host_part = if let Some(rest) = trimmed.strip_prefix("${") {
-            if let Some(close) = rest.find('}') {
-                &trimmed[..close + 3]
-            } else {
-                return None;
-            }
+            let close = rest.find('}')?;
+            &trimmed[..close + 3]
         } else {
             let parts: Vec<&str> = trimmed.split(':').collect();
             match parts.len() {

@@ -449,7 +449,7 @@ impl DevPanelApp {
             new_profile_desc: String::new(),
             new_profile_services: BTreeSet::new(),
             toasts: Vec::new(),
-            applied_dark: Some(true),
+            applied_dark: Some(initial_dark),
             explorer: FileExplorerState::default(),
             apps_state: AppsState::default(),
             workspaces_state: WorkspacesState::default(),
@@ -2538,5 +2538,276 @@ impl DevPanelApp {
         {
             self.toasts.remove(i);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use devpanel_core::config::AppPaths;
+    use devpanel_core::runtime::spawn_engine;
+
+    #[test]
+    fn render_all_sidebar_views_and_modals_no_deadlock() {
+        let dir = std::env::temp_dir().join(format!("devpanel_ui_test_{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let paths = AppPaths::from_override_root(dir.clone());
+        let (engine, events) = spawn_engine(paths).expect("spawn test engine");
+        let ctx = egui::Context::default();
+        let (_tx, menu_rx) = std::sync::mpsc::channel();
+        let (bg_toast_tx, bg_toast_rx) = std::sync::mpsc::channel();
+
+        let mut app = DevPanelApp {
+            engine,
+            events,
+            app_menu: None,
+            menu_rx,
+            tray: None,
+            snap: None,
+            active_view: NavView::Overview,
+            projects_tab: ProjectsTab::Workspace,
+            services_tab: ServicesTab::ProjectServices,
+            activity_tab: ActivityTab::Events,
+            settings_section: SettingsSection::General,
+            selected_project_id: None,
+            project_search: String::new(),
+            project_group_filter: None,
+            service_search: String::new(),
+            new_profile_service_filter: String::new(),
+            service_status_filter: ServiceFilterMode::All,
+            sidebar_collapsed: false,
+            drawer_open: true,
+            drawer_tab: DrawerTab::ServiceLogs,
+            drawer_service_id: None,
+            drawer_search: String::new(),
+            drawer_stream_filter: None,
+            drawer_auto_scroll: true,
+            drawer_logs: Vec::new(),
+            merged_logs: Vec::new(),
+            workbench_logs: Vec::new(),
+            expo_qr_show_http: false,
+            expo_info_cache: BTreeMap::new(),
+            workbench_cache: BTreeMap::new(),
+            bg_toast_tx,
+            bg_toast_rx,
+            log_search: String::new(),
+            log_regex: false,
+            log_stream_filter: None,
+            log_selected_services: BTreeSet::new(),
+            log_auto_scroll: true,
+            action_runs: BTreeMap::new(),
+            selected_run_id: None,
+            last_log_poll: Instant::now(),
+            env_views: BTreeMap::new(),
+            revealed_env_keys: BTreeSet::new(),
+            port_search: String::new(),
+            port_only_conflicts: false,
+            port_check_input: "3000".into(),
+            port_check_result: None,
+            history_zsh: true,
+            history_bash: true,
+            history_sessions: false,
+            history_filter_verified_only: false,
+            history_report: None,
+            folder_scan_results: Vec::new(),
+            selected_history_cmds: BTreeMap::new(),
+            reveal_mcp_token: false,
+            http_port_draft: "39742".into(),
+            last_synced_mcp_port: None,
+            notify_on_crash: true,
+            notify_on_approval: true,
+            notify_on_port_conflict: true,
+            cached_login_item: None,
+            cached_keychain_mcp: None,
+            cached_permissions: None,
+            update_state: UpdateUiState::default(),
+            busy_label: None,
+            copied_key: None,
+            cmd_palette_open: false,
+            cmd_palette_query: String::new(),
+            cmd_palette_idx: 0,
+            cmd_palette_focus_pending: false,
+            onboarding_step: 0,
+            onboarding_force_open: false,
+            quit_modal_open: false,
+            allow_real_close: false,
+            window_visible: true,
+            service_editor: None,
+            action_editor: None,
+            sys_service_editor: None,
+            lan_modal: None,
+            conflict_modal: None,
+            confirm_delete: None,
+            group_modal_open: false,
+            new_group_name: String::new(),
+            profile_modal_open: false,
+            new_profile_name: String::new(),
+            new_profile_desc: String::new(),
+            new_profile_services: BTreeSet::new(),
+            toasts: vec![ToastItem {
+                message: "smoke".into(),
+                is_error: false,
+                created: Instant::now(),
+            }],
+            applied_dark: Some(true),
+            explorer: FileExplorerState::default(),
+            apps_state: AppsState::default(),
+            workspaces_state: WorkspacesState::default(),
+            launcher: LauncherState::default(),
+            clipboard_ui: ClipboardUiState::default(),
+            clipboard_store: ClipboardStore::new(ClipboardSettings::default()),
+            clipboard_watcher: ClipboardWatcher::new(),
+            monitor_state: MonitorState::default(),
+            utils_state: UtilitiesState::default(),
+            hotkey_bridge: None,
+            hotkeys_initialized: true,
+            clipboard_loaded: true,
+        };
+
+        // Wait briefly for initial snapshot from Tokio runtime
+        for _ in 0..50 {
+            app.drain_events(&ctx);
+            if app.snap.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let views = [
+            NavView::Overview,
+            NavView::Projects,
+            NavView::Services,
+            NavView::Ports,
+            NavView::Activity,
+            NavView::Files,
+            NavView::Workspaces,
+            NavView::Clipboard,
+            NavView::Apps,
+            NavView::Processes,
+            NavView::Environment,
+            NavView::Storage,
+            NavView::FileUtils,
+            NavView::SystemUtils,
+            NavView::Settings,
+        ];
+        let settings_sections = [
+            SettingsSection::General,
+            SettingsSection::Appearance,
+            SettingsSection::Shortcuts,
+            SettingsSection::Permissions,
+            SettingsSection::Environment,
+            SettingsSection::Runtimes,
+            SettingsSection::Notifications,
+            SettingsSection::SecurityPrivacy,
+            SettingsSection::McpIntegration,
+            SettingsSection::Updates,
+            SettingsSection::Advanced,
+            SettingsSection::About,
+        ];
+        for (dark, (w, h)) in [(true, (1220.0, 760.0)), (false, (720.0, 560.0))] {
+            let p = Palette::from_dark(dark);
+            for view in views {
+                app.active_view = view;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(w, h),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| {
+                    let c = ui.ctx().clone();
+                    let _ = egui::Panel::left("test_sb")
+                        .exact_size(228.0)
+                        .show(ui, |ui| {
+                            app.render_sidebar(ui, &p, w < 960.0);
+                        });
+                    let _ = egui::Panel::bottom("test_dr").show(ui, |ui| {
+                        app.render_drawer(ui, &p);
+                    });
+                    let _ = egui::Panel::top("test_tb").show(ui, |ui| {
+                        app.render_topbar(ui, &p);
+                    });
+                    let _ = egui::CentralPanel::default().show(ui, |ui| match view {
+                        NavView::Overview => views_overview::render_overview(&mut app, ui, &p),
+                        NavView::Files => views_files::render_file_explorer(&mut app, ui, &p),
+                        NavView::Projects => views_overview::render_projects(&mut app, ui, &p),
+                        NavView::Services => views_services::render_services(&mut app, ui, &p),
+                        NavView::Workspaces => {
+                            views_productivity::render_workspaces(&mut app, ui, &p)
+                        }
+                        NavView::Processes => views_monitor::render_processes(&mut app, ui, &p),
+                        NavView::Ports => views_services::render_ports(&mut app, ui, &p),
+                        NavView::Apps => views_productivity::render_apps_manager(&mut app, ui, &p),
+                        NavView::Clipboard => {
+                            views_productivity::render_clipboard_manager(&mut app, ui, &p)
+                        }
+                        NavView::Environment => views_monitor::render_environment(&mut app, ui, &p),
+                        NavView::Storage => views_monitor::render_storage(&mut app, ui, &p),
+                        NavView::FileUtils => views_utilities::render_file_utils(&mut app, ui, &p),
+                        NavView::SystemUtils => {
+                            views_utilities::render_system_utils(&mut app, ui, &p)
+                        }
+                        NavView::Activity => views_settings::render_activity(&mut app, ui, &p),
+                        NavView::Settings => views_settings::render_settings(&mut app, ui, &p),
+                    });
+                    app.launcher.open = true;
+                    views_productivity::render_quick_launcher(&mut app, &c, &p);
+                    app.launcher.open = false;
+                    app.cmd_palette_open = true;
+                    modals::render_all_modals(&mut app, &c, &p);
+                    app.cmd_palette_open = false;
+                    app.render_toasts(&c, &p);
+                });
+            }
+            // Exercise secondary tabs and modals across every module.
+            for tab in [ProjectsTab::Workspace, ProjectsTab::Discover] {
+                app.projects_tab = tab;
+                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    views_overview::render_projects(&mut app, ui, &p);
+                });
+            }
+            for tab in [
+                ServicesTab::ProjectServices,
+                ServicesTab::SystemAndDocker,
+                ServicesTab::LiveLogs,
+            ] {
+                app.services_tab = tab;
+                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    views_services::render_services(&mut app, ui, &p);
+                });
+            }
+            for tab in [ActivityTab::Events, ActivityTab::HealthDoctor] {
+                app.activity_tab = tab;
+                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    views_settings::render_activity(&mut app, ui, &p);
+                });
+            }
+            for sec in settings_sections {
+                app.settings_section = sec;
+                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    views_settings::render_settings(&mut app, ui, &p);
+                });
+            }
+            app.drawer_tab = DrawerTab::ActionOutput;
+            app.onboarding_force_open = true;
+            app.quit_modal_open = true;
+            app.group_modal_open = true;
+            app.profile_modal_open = true;
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let c = ui.ctx().clone();
+                let _ = egui::Panel::bottom("test_dr_act").show(ui, |ui| {
+                    app.render_drawer(ui, &p);
+                });
+                onboarding::render_onboarding_wizard(&mut app, &c, &p);
+                modals::render_all_modals(&mut app, &c, &p);
+            });
+            app.drawer_tab = DrawerTab::ServiceLogs;
+            app.onboarding_force_open = false;
+            app.quit_modal_open = false;
+            app.group_modal_open = false;
+            app.profile_modal_open = false;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
